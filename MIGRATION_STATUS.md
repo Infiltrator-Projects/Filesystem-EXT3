@@ -1,5 +1,7 @@
 # EXT3 source consolidation — 6 November 2026
 
+> **Historical migration checkpoints.** The dated/versioned entries record earlier architectures. Production now uses `module/ext3_common.c` with hosted CORE write/create, volume format, allocation mapping and native DEFRAG plan/execute/verify/recover declared; the read-only build excludes mutation. Refer to [README](README.md) for current operation scope. The older metadata-only module and native kernel adapter are not production alternatives.
+
 This repository now contains all 19 native filesystem core, design and Linux VFS driver files from `Infiltrator-Projects/Filesystems` main `a253fb724ce1fd760a361219281effb6abd71367`. Its 3 matching canonical source files were preserved; the 16 Linux driver files were imported verbatim with original authorship.
 
 `standalone/kernel.json` now builds `ext3.ko` from this repository's own source rather than downloading a pinned central Filesystems source archive. `standalone/config.json` no longer selects an old EXT4 repository revision: the existing independent local CMake project builds `EXT3.so` directly, sharing only filesystem-neutral Libraries/Common ABI dependencies. The original pinned third-party backend path is no longer the source for the published source-embedded native RUN.
