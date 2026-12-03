@@ -1950,6 +1950,8 @@ typedef struct {
     CommonVolume *v;
     RelocPlan *plan;
     uint8_t *used,*owned,*inodes;
+    uint32_t *links;
+    uint16_t *xrefs;
     void *scratch;
     RelocDirectory *directories;
     uint32_t queued,current,parent,children,dot,dotdot;
@@ -2031,9 +2033,36 @@ static int reloc_inode(RelocScan *s,const IfsExt2Inode *inode,RelocFile *file)
     int rc=jread(&s->v->host,group*32768u+4u+k/16u,table);
     if(rc!=IFS_FS_OK)return rc;
     const uint8_t *raw=table+(k%16u)*256u;
-    /* No external attribute block or fragment address is part of this
-     * qualified allocation profile. Preserve every other inode byte. */
-    if(alloc_u32(raw+104u) || alloc_u32(raw+112u))return IFS_FS_UNSUPPORTED;
+    if(alloc_u32(raw+112u))return IFS_FS_UNSUPPORTED;
+    uint32_t xattr=alloc_u32(raw+104u),xattr_blocks=0u;
+    if(xattr){
+        if(!(s->v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR))
+            return IFS_FS_CORRUPT;
+        if(xattr>=s->plan->total || !reloc_bit(s->used,xattr) ||
+           s->xrefs[xattr]==UINT16_MAX)return IFS_FS_CORRUPT;
+        uint8_t attributes[ALLOC_BS];
+        rc=jread(&s->v->host,xattr,attributes);if(rc!=IFS_FS_OK)return rc;
+        if(!xattr_block_valid(attributes))return IFS_FS_CORRUPT;
+        uint32_t references=alloc_u32(attributes+4u);
+        if(++s->xrefs[xattr]>references)return IFS_FS_CORRUPT;
+        if(s->xrefs[xattr]==1u){rc=reloc_claim(s,xattr);if(rc!=IFS_FS_OK)return rc;}
+        xattr_blocks=1u;
+    }
+    const IfsExt2NodeType type=ifs_ext2_inode_type(inode);
+    if(type==IFS_EXT2_NODE_SYMLINK && alloc_u32(raw+28u)==xattr_blocks*8u){
+        if(inode->size>60u)return IFS_FS_CORRUPT;
+        if(file){
+            unsigned length=0u;file->inode=n;file->size=inode->size;file->blocks=0u;
+            EVP_MD_CTX *fast=EVP_MD_CTX_new();
+            if(!fast || EVP_DigestInit_ex(fast,EVP_sha256(),NULL)!=1 ||
+               EVP_DigestUpdate(fast,raw+40u,(size_t)inode->size)!=1 ||
+               EVP_DigestFinal_ex(fast,file->digest,&length)!=1 || length!=32u){
+                EVP_MD_CTX_free(fast);return IFS_FS_IO_ERROR;
+            }
+            EVP_MD_CTX_free(fast);
+        }
+        return IFS_FS_OK;
+    }
     uint64_t left=(inode->size+ALLOC_BS-1u)/ALLOC_BS;
     uint32_t count=0;
     EVP_MD_CTX *md=file?EVP_MD_CTX_new():NULL;
@@ -2046,11 +2075,13 @@ static int reloc_inode(RelocScan *s,const IfsExt2Inode *inode,RelocFile *file)
         for(unsigned j=0;j<depth;++j)span*=1024u;
         const uint64_t take=left<span?left:span;
         rc=reloc_tree(s,alloc_u32(raw+40u+4u*i),depth,take,
-                      ifs_ext2_inode_type(inode)!=IFS_EXT2_NODE_DIRECTORY,
+                      type!=IFS_EXT2_NODE_DIRECTORY,
                       md,&count);
         if(rc!=IFS_FS_OK)goto done;
         left-=take;
     }
+    if(count>UINT32_MAX-xattr_blocks){rc=IFS_FS_CORRUPT;goto done;}
+    count+=xattr_blocks;
     if(left || count>UINT32_MAX/8u || alloc_u32(raw+28u)!=count*8u) {
         rc=IFS_FS_CORRUPT;goto done;
     }
@@ -2100,15 +2131,23 @@ static int reloc_dirent(void *opaque,ifs_ext2_u32 number,IfsExt2NodeType type,
     if(s->rc!=IFS_FS_OK)return 1;
     const IfsExt2NodeType actual=ifs_ext2_inode_type(&inode);
     if((type!=IFS_EXT2_NODE_UNKNOWN && type!=actual) ||
-       (actual!=IFS_EXT2_NODE_REGULAR && actual!=IFS_EXT2_NODE_DIRECTORY) ||
-       (actual==IFS_EXT2_NODE_REGULAR && inode.links_count!=1u)) {
+       (actual!=IFS_EXT2_NODE_REGULAR && actual!=IFS_EXT2_NODE_DIRECTORY &&
+        actual!=IFS_EXT2_NODE_SYMLINK) ||
+       (actual!=IFS_EXT2_NODE_DIRECTORY && !inode.links_count)) {
         s->rc=IFS_FS_UNSUPPORTED;return 1;
+    }
+    if(actual!=IFS_EXT2_NODE_DIRECTORY && reloc_bit(s->inodes,number-1u)){
+        uint32_t state=s->links[number-1u],seen=(state&0xffffu)+1u;
+        if(!state || seen>(state>>16)){s->rc=IFS_FS_CORRUPT;return 1;}
+        s->links[number-1u]=(state&0xffff0000u)|seen;return 0;
     }
     /* Claim the full directory chain just like a file; directory bytes
      * are hashed and moved without changing the inode or its references.
      * The root itself remains pinned by the native journal geometry. */
     s->rc=reloc_inode(s,&inode,&s->plan->files[s->plan->count]);
     if(s->rc!=IFS_FS_OK)return 1;
+    if(actual!=IFS_EXT2_NODE_DIRECTORY)
+        s->links[number-1u]=((uint32_t)inode.links_count<<16)|1u;
     ++s->plan->count;
     if(actual==IFS_EXT2_NODE_DIRECTORY) {
         if(s->queued>=s->plan->capacity){s->rc=IFS_FS_CORRUPT;return 1;}
@@ -2139,13 +2178,18 @@ static int reloc_snapshot(CommonVolume *v,RelocPlan **out,uint8_t **bitmap)
     uint8_t *used=v->host.allocate(v->host.context,nb);
     uint8_t *owned=v->host.allocate(v->host.context,nb);
     uint8_t *inodes=v->host.allocate(v->host.context,ib);
+    uint32_t *links=v->host.allocate(v->host.context,(size_t)cap*sizeof(*links));
+    uint16_t *xrefs=v->host.allocate(v->host.context,(size_t)total*sizeof(*xrefs));
     RelocDirectory *dirs=v->host.allocate(v->host.context,(size_t)cap*sizeof(*dirs));
     void *work=scratch(v),*lookup=scratch(v);
-    if(!p->files || !used || !owned || !inodes || !dirs || !work || !lookup) {
+    if(!p->files || !used || !owned || !inodes || !links || !xrefs ||
+       !dirs || !work || !lookup) {
         rc=IFS_FS_NO_MEMORY;goto done;
     }
     memset(used,0,nb);memset(owned,0,nb);memset(inodes,0,ib);
     memset(p->files,0,(size_t)cap*sizeof(*p->files));
+    memset(links,0,(size_t)cap*sizeof(*links));
+    memset(xrefs,0,(size_t)total*sizeof(*xrefs));
     rc=jread(&v->host,1u,gdt);if(rc!=IFS_FS_OK)goto done;
     const uint32_t groups=v->media.fs.group_count;
     for(uint32_t g=0;g<groups;++g) {
@@ -2175,7 +2219,8 @@ static int reloc_snapshot(CommonVolume *v,RelocPlan **out,uint8_t **bitmap)
         rc=IFS_FS_CORRUPT;goto done;
     }
     RelocScan scan={.v=v,.plan=p,.used=used,.owned=owned,
-                    .inodes=inodes,.scratch=lookup,.directories=dirs,
+                    .inodes=inodes,.links=links,.xrefs=xrefs,
+                    .scratch=lookup,.directories=dirs,
                     .queued=1u,.rc=IFS_FS_OK};
     IfsExt2Inode root;
     rc=status(engine()->root(&v->media,&root,work,ALLOC_BS));
@@ -2202,6 +2247,12 @@ static int reloc_snapshot(CommonVolume *v,RelocPlan **out,uint8_t **bitmap)
            dir.links_count!=scan.children+2u){rc=IFS_FS_CORRUPT;goto done;}
         ++group_dirs[(dir.number-1u)/1024u];
     }
+    for(uint32_t block=0u;block<total;++block)if(xrefs[block]){
+        rc=jread(&v->host,block,map);if(rc!=IFS_FS_OK)goto done;
+        if(!xattr_block_valid(map) || alloc_u32(map+4u)!=xrefs[block]){
+            rc=IFS_FS_CORRUPT;goto done;
+        }
+    }
     /* Reserved inode numbers are fixed in the native format; any other
      * allocated inode must have been seen exactly once in the directory tree. */
     uint64_t free_inodes=0;
@@ -2212,6 +2263,10 @@ static int reloc_snapshot(CommonVolume *v,RelocPlan **out,uint8_t **bitmap)
             const uint32_t i=g*1024u+k;
             const int bit=reloc_bit(map,k);
             if(bit!=(i<10u || reloc_bit(inodes,i))) {
+                rc=IFS_FS_CORRUPT;goto done;
+            }
+            if(reloc_bit(inodes,i) && links[i] &&
+               (links[i]&0xffffu)!=(links[i]>>16)){
                 rc=IFS_FS_CORRUPT;goto done;
             }
             if(!bit)++count;
@@ -2231,6 +2286,8 @@ done:
     if(used)v->host.release(v->host.context,used);
     if(owned)v->host.release(v->host.context,owned);
     if(inodes)v->host.release(v->host.context,inodes);
+    if(links)v->host.release(v->host.context,links);
+    if(xrefs)v->host.release(v->host.context,xrefs);
     if(dirs)v->host.release(v->host.context,dirs);
     reloc_free(v,p);return rc;
 }
