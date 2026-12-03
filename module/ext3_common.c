@@ -2765,12 +2765,62 @@ static int volume_label(void *mounted,char *out,uint32_t capacity,uint32_t *byte
     *bytes=length;
     return v2_leave_operation(IFS_FS_OK);
 }
+#if !defined(IFS_EXT3_READ_ONLY_BUILD)
+static int volume_set_label(void *mounted,const char *label)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(mounted);int rc=alloc_profile(v);
+    if(rc!=IFS_FS_OK || !label){
+        if(rc==IFS_FS_OK)rc=IFS_FS_INVALID;
+        return v2_leave_operation(rc);
+    }
+    if(v->reloc_plan)return v2_leave_operation(IFS_FS_BUSY);
+    size_t length=0u;while(length<=16u && label[length])++length;
+    if(length>16u)return v2_leave_operation(IFS_FS_INVALID);
+    /* Publish backup superblocks first. A crash before the final primary
+     * transaction leaves the mounted label unchanged; every individual
+     * backup update is protected by the filesystem's own JBD log. */
+    for(uint32_t pass=v->media.fs.group_count;pass>1u;--pass){
+        uint32_t group=pass-1u;
+        AllocTxn backup={.v=v,.hint=v->allocation_hint};AllocPatch *block=NULL;
+        rc=alloc_patch(&backup,group*32768u,&block);
+        if(rc==IFS_FS_OK){
+            if(alloc_u16(block->after+56u)!=0xef53u){rc=IFS_FS_CORRUPT;}
+            else{
+                memset(block->after+120u,0,16u);
+                memcpy(block->after+120u,label,length);block->dirty=1;
+                rc=alloc_commit(&backup);
+            }
+        }
+        alloc_release(&backup);if(rc!=IFS_FS_OK)return v2_leave_operation(rc);
+    }
+    AllocTxn primary={.v=v,.hint=v->allocation_hint};AllocPatch *block=NULL;
+    rc=alloc_patch(&primary,0u,&block);
+    if(rc==IFS_FS_OK){
+        if(alloc_u16(block->after+1024u+56u)!=0xef53u)rc=IFS_FS_CORRUPT;
+        else{
+            memset(block->after+1024u+120u,0,16u);
+            memcpy(block->after+1024u+120u,label,length);block->dirty=1;
+            rc=alloc_commit(&primary);
+        }
+    }
+    alloc_release(&primary);
+    if(rc==IFS_FS_OK){
+        memset(v->media.fs.label,0,sizeof(v->media.fs.label));
+        memcpy(v->media.fs.label,label,length);
+    }
+    return v2_leave_operation(rc);
+}
+#endif
 
 static const IfsFsVolumeOpsV2 volume_group = {
     .header = { IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2),
         IFS_FS_GROUP_VOLUME, 0u, IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_SYNC | IFS_FS_VOLUME_LABEL_GET
 #if !defined(IFS_EXT3_FIRMWARE_BUILD)
         | IFS_FS_VOLUME_FORMAT
+#if !defined(IFS_EXT3_READ_ONLY_BUILD)
+        | IFS_FS_VOLUME_LABEL_SET
+#endif
 #endif
     },
     .query = guarded_volume_query,
@@ -2778,6 +2828,9 @@ static const IfsFsVolumeOpsV2 volume_group = {
     .sync = guarded_volume_sync
 #if !defined(IFS_EXT3_FIRMWARE_BUILD)
     , .format = guarded_format_ext3
+#if !defined(IFS_EXT3_READ_ONLY_BUILD)
+    , .set_label = volume_set_label
+#endif
 #endif
 };
 /* V2 CORE directly owns the implemented production read/write and namespace
