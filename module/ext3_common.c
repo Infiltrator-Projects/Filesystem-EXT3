@@ -2972,6 +2972,24 @@ static int volume_check(void *mounted,uint32_t flags,uint64_t *errors)
     if(used)v->host.release(v->host.context,used);
     reloc_free(v,snapshot);return v2_leave_operation(rc);
 }
+static int volume_repair(void *mounted,uint32_t flags,uint64_t *repairs)
+{
+    if(repairs)*repairs=0u;
+    if(!repairs || flags)return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(mounted);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)
+        return v2_leave_operation(IFS_FS_ACCESS);
+    if(v->reloc_plan || v->mutation_fault)return v2_leave_operation(IFS_FS_BUSY);
+    uint8_t sb[ALLOC_BS],journal[ALLOC_BS];uint32_t total=0u;
+    int rc=journal_profile(&v->host,sb,journal,&total);
+    if(rc==IFS_FS_OK &&
+       (jbe32(journal+28u) || (alloc_u32(sb+1024u+96u)&4u)))
+        rc=IFS_FS_CORRUPT;
+    if(rc==IFS_FS_OK){*repairs=v->mount_recovered;v->mount_recovered=0u;}
+    return v2_leave_operation(rc);
+}
 static int volume_scrub(void *mounted,uint32_t flags,uint64_t *errors)
 {
     return volume_check(mounted,flags,errors);
@@ -3173,7 +3191,7 @@ static const IfsFsVolumeOpsV2 volume_group = {
         | IFS_FS_VOLUME_FORMAT
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
         | IFS_FS_VOLUME_LABEL_SET | IFS_FS_VOLUME_RESIZE | IFS_FS_VOLUME_CHECK |
-          IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_TRIM
+          IFS_FS_VOLUME_REPAIR | IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_TRIM
 #endif
 #endif
     },
@@ -3184,13 +3202,12 @@ static const IfsFsVolumeOpsV2 volume_group = {
     , .format = guarded_format_ext3
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
     , .set_label = volume_set_label, .resize = volume_resize, .check = volume_check,
-      .scrub = volume_scrub, .trim = volume_trim
+      .repair = volume_repair, .scrub = volume_scrub, .trim = volume_trim
 #endif
 #endif
 };
 /* V2 CORE directly owns the implemented production read/write and namespace
- * operations. Missing allocate/create/repair callbacks are deliberate
- * capability denials rather than successful placeholders. */
+ * operations; firmware retains its deliberately read-only contract. */
 static const IfsFsCoreOpsV2 core_group = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2),
         IFS_FS_GROUP_CORE, 0u,
