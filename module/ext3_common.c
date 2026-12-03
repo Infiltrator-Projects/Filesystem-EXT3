@@ -39,6 +39,7 @@ typedef struct {
     void *reloc_plan;
     uintptr_t reloc_token;
     uint64_t mount_recovered; /* journal transactions completed under this lease */
+    uint32_t open_handles;
 #endif
 } CommonVolume;
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
@@ -323,6 +324,9 @@ static int unmount(void *volume)
     CommonVolume *v=session_lookup(volume);
     IfsFsHostRuntimeV2 h;
     if (!valid(v)) return IFS_FS_INVALID;
+#if !defined(IFS_EXT3_READ_ONLY_BUILD)
+    if(v->open_handles)return IFS_FS_BUSY;
+#endif
     for(size_t i=0;i<IFS_EXT_V2_MAX_SESSIONS;++i) {
         if(sessions[i].token==(uintptr_t)volume) {
             sessions[i].token=0u;
@@ -1267,7 +1271,7 @@ static int alloc_remove(void *volume,const char *path)
 {
     CommonVolume *v=session_lookup(volume);int rc=alloc_profile(v);
     if(rc!=IFS_FS_OK)return rc;
-    if(v->reloc_plan)return IFS_FS_BUSY;
+    if(v->reloc_plan || v->open_handles)return IFS_FS_BUSY;
     void *work=scratch(v);if(!work)return IFS_FS_NO_MEMORY;
     IfsExt2Inode parent,target;const char *name=NULL;uint32_t length=0u;
     rc=alloc_parent(v,path,&parent,&name,&length,work);if(rc!=IFS_FS_OK)goto done;
@@ -1529,6 +1533,7 @@ static int alloc_rename(void *volume,const char *old_path,const char *new_path)
     int replacing=st==IFS_EXT2_OK,destination_inline=0;
     if(!replacing && st!=IFS_EXT2_ERROR_NOT_FOUND){rc=status(st);goto done;}
     if(replacing){
+        if(v->open_handles){rc=IFS_FS_BUSY;goto done;}
         if(found.number==source.number){rc=IFS_FS_OK;goto done;}
         IfsExt2NodeType destination=ifs_ext2_inode_type(&found);
         if(destination!=kind || found.number<11u || found.flags ||
@@ -1643,6 +1648,207 @@ static int guarded_write_file(void *v,const char *path,uint64_t pos,
     if(rc==IFS_FS_OK)rc=alloc_write_inode(mounted,&inode,pos,data,length);
     unscratch(mounted,work);return v2_leave_operation(rc);
 }
+
+#define EXT3_HANDLE_MAGIC UINT64_C(0x45585433484e444c)
+typedef struct {
+    uint64_t magic;
+    uintptr_t owner;
+    uint32_t inode,generation,flags;
+} Ext3FileHandle;
+static int handle_inode(void *volume,void *opaque,uint32_t access,
+                        CommonVolume **mounted,Ext3FileHandle **handle,
+                        IfsExt2Inode *inode,void *work)
+{
+    CommonVolume *v=session_lookup(volume);Ext3FileHandle *h=opaque;
+    if(!valid(v) || !h || h->magic!=EXT3_HANDLE_MAGIC ||
+       h->owner!=(uintptr_t)volume || !(h->flags&access))return IFS_FS_INVALID;
+    int rc=status(ifs_ext2_read_inode(&v->media.fs,h->inode,inode,work,ALLOC_BS));
+    if(rc!=IFS_FS_OK)return rc;
+    if(inode->generation!=h->generation ||
+       ifs_ext2_inode_type(inode)!=IFS_EXT2_NODE_REGULAR)return IFS_FS_INVALID;
+    *mounted=v;*handle=h;return IFS_FS_OK;
+}
+static int handles_open(void *volume,const char *path,uint32_t flags,void **out)
+{
+    if(out)*out=NULL;
+    if(!out || !path || !ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    if((flags&IFS_FS_OPEN_WRITE) &&
+       (v->host.capabilities&IFS_FS_HOST_READ_ONLY))
+        return v2_leave_operation(IFS_FS_ACCESS);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    IfsExt2Inode inode;int rc=resolve(v,path,&inode,NULL,NULL,work);
+    if(rc==IFS_FS_NOT_FOUND && (flags&IFS_FS_OPEN_CREATE)){
+        rc=alloc_create(volume,path,IFS_FS_ENTRY_FILE);
+        if(rc==IFS_FS_OK)rc=resolve(v,path,&inode,NULL,NULL,work);
+    }else if(rc==IFS_FS_OK && (flags&(IFS_FS_OPEN_CREATE|IFS_FS_OPEN_EXCLUSIVE))==
+                              (IFS_FS_OPEN_CREATE|IFS_FS_OPEN_EXCLUSIVE))
+        rc=IFS_FS_EXISTS;
+    if(rc!=IFS_FS_OK)goto done;
+    if(ifs_ext2_inode_type(&inode)!=IFS_EXT2_NODE_REGULAR){
+        /* Native path resolution never follows a symbolic link, so the
+         * portable NOFOLLOW contract is enforced for every open. */
+        rc=IFS_FS_INVALID;goto done;
+    }
+    if(flags&IFS_FS_OPEN_TRUNCATE){
+        rc=alloc_resize_inode(v,&inode,0u);if(rc!=IFS_FS_OK)goto done;
+        rc=status(ifs_ext2_read_inode(&v->media.fs,inode.number,&inode,work,ALLOC_BS));
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    if(v->open_handles==UINT32_MAX){rc=IFS_FS_NO_MEMORY;goto done;}
+    Ext3FileHandle *h=v->host.allocate(v->host.context,sizeof(*h));
+    if(!h){rc=IFS_FS_NO_MEMORY;goto done;}
+    *h=(Ext3FileHandle){.magic=EXT3_HANDLE_MAGIC,.owner=(uintptr_t)volume,
+        .inode=inode.number,.generation=inode.generation,.flags=flags};
+    ++v->open_handles;*out=h;rc=IFS_FS_OK;
+done:
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_close(void *volume,void *opaque)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);Ext3FileHandle *h=opaque;
+    if(!valid(v) || !h || h->magic!=EXT3_HANDLE_MAGIC ||
+       h->owner!=(uintptr_t)volume || !v->open_handles)
+        return v2_leave_operation(IFS_FS_INVALID);
+    h->magic=0u;--v->open_handles;v->host.release(v->host.context,h);
+    return v2_leave_operation(IFS_FS_OK);
+}
+static int handles_pread(void *volume,void *opaque,uint64_t offset,
+                         void *destination,uint32_t capacity,uint32_t *read_bytes)
+{
+    if(read_bytes)*read_bytes=0u;
+    if(!read_bytes || (!destination && capacity))return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    Ext3FileHandle *h=NULL;IfsExt2Inode inode;
+    int rc=handle_inode(volume,opaque,IFS_FS_OPEN_READ,&v,&h,&inode,work);
+    if(rc==IFS_FS_OK && capacity)
+        rc=status(ifs_ext2_read_file(&v->media.fs,&inode,offset,destination,
+                                    capacity,work,ALLOC_BS,read_bytes));
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_pwrite(void *volume,void *opaque,uint64_t offset,
+                          const void *source,uint32_t length,uint32_t *written)
+{
+    if(written)*written=0u;
+    if(!written || (!source && length))return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    Ext3FileHandle *h=NULL;IfsExt2Inode inode;
+    int rc=handle_inode(volume,opaque,IFS_FS_OPEN_WRITE,&v,&h,&inode,work);
+    if(rc==IFS_FS_OK)rc=alloc_write_inode(v,&inode,offset,source,length);
+    if(rc==IFS_FS_OK)*written=length;
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_resize(void *volume,void *opaque,uint64_t length)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    Ext3FileHandle *h=NULL;IfsExt2Inode inode;
+    int rc=handle_inode(volume,opaque,IFS_FS_OPEN_WRITE,&v,&h,&inode,work);
+    if(rc==IFS_FS_OK)rc=alloc_resize_inode(v,&inode,length);
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_sync(void *volume,void *opaque,uint32_t flags)
+{
+    if(flags&~IFS_FS_SYNC_ALL)return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    Ext3FileHandle *h=NULL;IfsExt2Inode inode;
+    int rc=handle_inode(volume,opaque,IFS_FS_OPEN_READ|IFS_FS_OPEN_WRITE,
+                        &v,&h,&inode,work);
+    if(rc==IFS_FS_OK)rc=(v->host.capabilities&IFS_FS_HOST_READ_ONLY)?IFS_FS_OK:
+        v->host.flush && v->host.flush(v->host.context)==0?
+        IFS_FS_OK:IFS_FS_IO_ERROR;
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+#define EXT3_CURSOR_MAGIC UINT64_C(0x4558543344495243)
+typedef struct {
+    uint64_t magic;
+    uintptr_t owner;
+    uint32_t inode,generation,index;
+} Ext3DirectoryCursor;
+static int handles_open_dir(void *volume,const char *path,void **out)
+{
+    if(out)*out=NULL;
+    if(!out || !path)return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    IfsExt2Inode inode;int rc=resolve(v,path,&inode,NULL,NULL,work);
+    if(rc==IFS_FS_OK && ifs_ext2_inode_type(&inode)!=IFS_EXT2_NODE_DIRECTORY)
+        rc=IFS_FS_INVALID;
+    if(rc==IFS_FS_OK && v->open_handles==UINT32_MAX)rc=IFS_FS_NO_MEMORY;
+    if(rc==IFS_FS_OK){
+        Ext3DirectoryCursor *cursor=v->host.allocate(v->host.context,sizeof(*cursor));
+        if(!cursor)rc=IFS_FS_NO_MEMORY;
+        else{
+            *cursor=(Ext3DirectoryCursor){.magic=EXT3_CURSOR_MAGIC,
+                .owner=(uintptr_t)volume,.inode=inode.number,
+                .generation=inode.generation};
+            ++v->open_handles;*out=cursor;
+        }
+    }
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_next_dir(void *volume,void *opaque,IfsFsEntryV2 *entry)
+{
+    if(!entry)return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);Ext3DirectoryCursor *cursor=opaque;
+    if(!valid(v) || !cursor || cursor->magic!=EXT3_CURSOR_MAGIC ||
+       cursor->owner!=(uintptr_t)volume)return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(v),*lookup=scratch(v);int rc=IFS_FS_NO_MEMORY;
+    if(!work || !lookup)goto done;
+    IfsExt2Inode inode;
+    rc=status(ifs_ext2_read_inode(&v->media.fs,cursor->inode,&inode,work,ALLOC_BS));
+    if(rc!=IFS_FS_OK)goto done;
+    if(inode.generation!=cursor->generation ||
+       ifs_ext2_inode_type(&inode)!=IFS_EXT2_NODE_DIRECTORY){
+        rc=IFS_FS_INVALID;goto done;
+    }
+    EnumerateState state={.volume=v,.entry=entry,.skip=cursor->index,
+                          .lookup_scratch=lookup,.result=IFS_FS_END};
+    IfsExt2Status st=ifs_ext2_iterate_directory(&v->media.fs,&inode,
+                              enumerate_callback,&state,work,ALLOC_BS);
+    if(state.found && st==IFS_EXT2_STOP){
+        rc=state.result;if(rc==IFS_FS_OK)++cursor->index;
+    }else if(st==IFS_EXT2_OK)rc=IFS_FS_END;
+    else rc=status(st);
+done:
+    unscratch(v,lookup);unscratch(v,work);return v2_leave_operation(rc);
+}
+static int handles_close_dir(void *volume,void *opaque)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);Ext3DirectoryCursor *cursor=opaque;
+    if(!valid(v) || !cursor || cursor->magic!=EXT3_CURSOR_MAGIC ||
+       cursor->owner!=(uintptr_t)volume || !v->open_handles)
+        return v2_leave_operation(IFS_FS_INVALID);
+    cursor->magic=0u;--v->open_handles;v->host.release(v->host.context,cursor);
+    return v2_leave_operation(IFS_FS_OK);
+}
+static const IfsFsHandlesV2 handles_group={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsHandlesV2),IFS_FS_GROUP_HANDLES,0u,
+             IFS_FS_HANDLE_OPEN|IFS_FS_HANDLE_READ|IFS_FS_HANDLE_WRITE|
+             IFS_FS_HANDLE_RESIZE|IFS_FS_HANDLE_SYNC|IFS_FS_HANDLE_DIR},
+    .open=handles_open,.close=handles_close,.pread=handles_pread,
+    .pwrite=handles_pwrite,.resize=handles_resize,.sync=handles_sync,
+    .open_dir=handles_open_dir,.next_dir=handles_next_dir,
+    .close_dir=handles_close_dir
+};
 
 /* Native volume relocation. The existing journal transaction owns data,
  * allocation bits and indirect pointers together. No temporary external file,
@@ -2611,6 +2817,7 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t group,
     if (group == IFS_FS_GROUP_DEFRAG) return &defrag_group.header;
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
     if (group == IFS_FS_GROUP_ALLOCATION) return &allocation_group.header;
+    if (group == IFS_FS_GROUP_HANDLES) return &handles_group.header;
 #endif
     if (group == IFS_FS_GROUP_METADATA) return &metadata_group.header;
     return NULL;
@@ -2629,6 +2836,7 @@ static const IfsFsModuleApiV2 common_v2 = {
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG) |
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION) |
+                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES) |
 #endif
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA),
     .query_group = query_group
