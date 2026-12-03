@@ -2959,6 +2959,53 @@ static int volume_set_label(void *mounted,const char *label)
     }
     return v2_leave_operation(rc);
 }
+static int volume_check(void *mounted,uint32_t flags,uint64_t *errors)
+{
+    if(errors)*errors=0u;
+    if(!errors || flags)return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(mounted);
+    if(!valid(v))return v2_leave_operation(IFS_FS_INVALID);
+    RelocPlan *snapshot=NULL;uint8_t *used=NULL;
+    int rc=reloc_snapshot(v,&snapshot,&used);
+    if(rc==IFS_FS_CORRUPT){*errors=1u;rc=IFS_FS_OK;}
+    if(used)v->host.release(v->host.context,used);
+    reloc_free(v,snapshot);return v2_leave_operation(rc);
+}
+static int volume_scrub(void *mounted,uint32_t flags,uint64_t *errors)
+{
+    return volume_check(mounted,flags,errors);
+}
+static int volume_trim(void *mounted,uint64_t offset,uint64_t length)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(mounted);int rc=alloc_profile(v);
+    if(rc!=IFS_FS_OK)return v2_leave_operation(rc);
+    if(!length || offset>v->host.volume_bytes ||
+       length>v->host.volume_bytes-offset)return v2_leave_operation(IFS_FS_INVALID);
+    if(!v->host.discard)return v2_leave_operation(IFS_FS_UNSUPPORTED);
+    if(v->reloc_plan || v->mutation_fault)return v2_leave_operation(IFS_FS_BUSY);
+    RelocPlan *snapshot=NULL;uint8_t *used=NULL;
+    rc=reloc_snapshot(v,&snapshot,&used);if(rc!=IFS_FS_OK)goto done;
+    uint64_t first=(offset+ALLOC_BS-1u)/ALLOC_BS;
+    uint64_t limit=(offset+length)/ALLOC_BS;
+    if(limit>v->media.fs.total_blocks)limit=v->media.fs.total_blocks;
+    for(uint64_t block=first;block<limit;){
+        while(block<limit && reloc_bit(used,(uint32_t)block))++block;
+        uint64_t start=block;
+        while(block<limit && !reloc_bit(used,(uint32_t)block))++block;
+        if(block==start)continue;
+        if(v->host.cancelled && v->host.cancelled(v->host.context)){
+            rc=IFS_FS_BUSY;goto done;
+        }
+        if(v->host.discard(v->host.context,start*ALLOC_BS,
+                           (block-start)*ALLOC_BS)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+    }
+    rc=v->host.flush(v->host.context)==0?IFS_FS_OK:IFS_FS_IO_ERROR;
+done:
+    if(used)v->host.release(v->host.context,used);
+    reloc_free(v,snapshot);return v2_leave_operation(rc);
+}
 #endif
 
 static const IfsFsVolumeOpsV2 volume_group = {
@@ -2967,7 +3014,8 @@ static const IfsFsVolumeOpsV2 volume_group = {
 #if !defined(IFS_EXT3_FIRMWARE_BUILD)
         | IFS_FS_VOLUME_FORMAT
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
-        | IFS_FS_VOLUME_LABEL_SET
+        | IFS_FS_VOLUME_LABEL_SET | IFS_FS_VOLUME_CHECK |
+          IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_TRIM
 #endif
 #endif
     },
@@ -2977,7 +3025,8 @@ static const IfsFsVolumeOpsV2 volume_group = {
 #if !defined(IFS_EXT3_FIRMWARE_BUILD)
     , .format = guarded_format_ext3
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
-    , .set_label = volume_set_label
+    , .set_label = volume_set_label, .check = volume_check,
+      .scrub = volume_scrub, .trim = volume_trim
 #endif
 #endif
 };
