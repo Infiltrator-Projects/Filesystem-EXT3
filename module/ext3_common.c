@@ -1147,6 +1147,11 @@ static int alloc_create(void *volume,const char *path,uint32_t type)
     rc=alloc_inode(&t,ino,&fp,&fr);if(rc!=IFS_FS_OK)goto release;
     memset(fr,0,256u);alloc_p16(fr,type==IFS_FS_ENTRY_DIRECTORY?0040755u:0100644u);
     alloc_p16(fr+26,type==IFS_FS_ENTRY_DIRECTORY?2u:1u);fp->dirty=1;
+    if(v->host.realtime_ns){
+        uint64_t now=v->host.realtime_ns(v->host.context)/UINT64_C(1000000000);
+        if(now<=UINT32_MAX){alloc_p32(fr+8u,(uint32_t)now);
+            alloc_p32(fr+12u,(uint32_t)now);alloc_p32(fr+16u,(uint32_t)now);}
+    }
     /* Directory links, initial dot records, allocation and the parent
      * entry are one native JBD transaction. No intermediate namespace is
      * made durable, and each descriptor's used-directory count is exact. */
@@ -1206,6 +1211,7 @@ static int alloc_create(void *volume,const char *path,uint32_t type)
     alloc_p32(d,ino);alloc_p16(d+4,rec);d[6]=(uint8_t)len;
     d[7]=type==IFS_FS_ENTRY_DIRECTORY?2u:1u;
     memcpy(d+8,leaf,len);dp->dirty=1;
+    alloc_touch(v,rr,1);rp->dirty=1;
     rc=alloc_commit(&t);
 release:
     alloc_release(&t);
@@ -1310,7 +1316,9 @@ static int alloc_remove(void *volume,const char *path)
         if(rc==IFS_FS_OK)rc=alloc_inode(&links,target.number,&tp,&tr);
         if(rc==IFS_FS_OK)rc=remove_parent_entry(&links,pp,pr,(uint32_t)parent.size,
                                                 target.number,name,length);
-        if(rc==IFS_FS_OK){alloc_p16(tr+26u,target.links_count-1u);tp->dirty=1;
+        if(rc==IFS_FS_OK){alloc_p16(tr+26u,target.links_count-1u);
+                          alloc_touch(v,tr,0);tp->dirty=1;
+                          alloc_touch(v,pr,1);pp->dirty=1;
                           rc=alloc_commit(&links);}
         alloc_release(&links);goto done;
     }
@@ -1344,6 +1352,7 @@ static int alloc_remove(void *volume,const char *path)
        alloc_u32(tr+104u) || alloc_u32(tr+112u) || pointers){
         rc=IFS_FS_CORRUPT;goto release;
     }
+    alloc_touch(v,pr,1);pp->dirty=1;
     memset(tr,0,256u);tp->dirty=1;
     rc=alloc_free_inode(&t,target.number,directory);if(rc==IFS_FS_OK)rc=alloc_commit(&t);
 release:
@@ -1394,7 +1403,7 @@ static int alloc_write_inode(CommonVolume *v,const IfsExt2Inode *inode,
         }
         if(rc==IFS_FS_OK){
             if(end>size)alloc_set_size_raw(raw,end);
-            ip->dirty=1;rc=alloc_commit(&t);
+            alloc_touch(v,raw,1);ip->dirty=1;rc=alloc_commit(&t);
         }
         alloc_release(&t);if(rc!=IFS_FS_OK)return rc;
         if(end>size)size=end;
@@ -1409,13 +1418,23 @@ static int alloc_resize_inode(CommonVolume *v,const IfsExt2Inode *inode,
     if(v->reloc_plan)return IFS_FS_BUSY;
     if(!inode || ifs_ext2_inode_type(inode)!=IFS_EXT2_NODE_REGULAR || inode->flags ||
        (bytes && (bytes-1u)/ALLOC_BS>UINT32_MAX))return IFS_FS_UNSUPPORTED;
-    if(bytes<inode->size)return alloc_shrink_inode(v,inode->number,bytes);
+    if(bytes<inode->size){
+        rc=alloc_shrink_inode(v,inode->number,bytes);if(rc!=IFS_FS_OK)return rc;
+        AllocTxn touched={.v=v,.hint=v->allocation_hint};
+        AllocPatch *tip=NULL;uint8_t *traw=NULL;
+        rc=alloc_inode(&touched,inode->number,&tip,&traw);
+        if(rc==IFS_FS_OK && alloc_size_raw(traw)!=bytes)rc=IFS_FS_BUSY;
+        if(rc==IFS_FS_OK){alloc_touch(v,traw,1);tip->dirty=1;
+            rc=alloc_commit(&touched);}
+        alloc_release(&touched);return rc;
+    }
     if(bytes==inode->size)return IFS_FS_OK;
     AllocTxn t={.v=v,.hint=v->allocation_hint};AllocPatch *ip;uint8_t *raw;
     rc=alloc_inode(&t,inode->number,&ip,&raw);
     if(rc==IFS_FS_OK && (alloc_u32(raw+104u) || alloc_u32(raw+112u)))
         rc=IFS_FS_UNSUPPORTED;
-    if(rc==IFS_FS_OK){alloc_set_size_raw(raw,bytes);ip->dirty=1;rc=alloc_commit(&t);}
+    if(rc==IFS_FS_OK){alloc_set_size_raw(raw,bytes);alloc_touch(v,raw,1);
+        ip->dirty=1;rc=alloc_commit(&t);}
     alloc_release(&t);return rc;
 }
 static int alloc_truncate(void *volume,const char *path,uint64_t bytes)
@@ -1608,7 +1627,8 @@ static int alloc_rename(void *volume,const char *old_path,const char *new_path)
         rc=alloc_inode(&t,destination_inode.number,&dp,&draw);
         if(rc!=IFS_FS_OK)goto release;
         if(!destination_directory && destination_inode.links_count>1u){
-            alloc_p16(draw+26u,destination_inode.links_count-1u);dp->dirty=1;
+            alloc_p16(draw+26u,destination_inode.links_count-1u);
+            alloc_touch(v,draw,0);dp->dirty=1;
             goto destination_done;
         }
         if(destination_directory){
@@ -1631,6 +1651,9 @@ static int alloc_rename(void *volume,const char *old_path,const char *new_path)
         if(rc!=IFS_FS_OK)goto release;
 destination_done:;
     }
+    alloc_touch(v,oraw,1);op->dirty=1;
+    alloc_touch(v,nraw,1);np->dirty=1;
+    alloc_touch(v,sraw,0);sp->dirty=1;
     rc=alloc_commit(&t);
 release:
     alloc_release(&t);
