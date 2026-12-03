@@ -313,17 +313,21 @@ static int guarded_mount(const IfsFsHostRuntimeV2 *h, void **out,
 }
 
 
-static int valid(const CommonVolume *v)
+static int mounted_session(const CommonVolume *v)
 {
     return v && v->media.mounted && v->host.read_at &&
         v->media.host.device.user == v;
+}
+static int valid(const CommonVolume *v)
+{
+    return mounted_session(v) && !v->mutation_fault;
 }
 
 static int unmount(void *volume)
 {
     CommonVolume *v=session_lookup(volume);
     IfsFsHostRuntimeV2 h;
-    if (!valid(v)) return IFS_FS_INVALID;
+    if (!mounted_session(v)) return IFS_FS_INVALID;
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
     if(v->open_handles)return IFS_FS_BUSY;
 #endif
@@ -1788,7 +1792,7 @@ static int handles_close(void *volume,void *opaque)
 {
     if(!v2_enter_operation())return IFS_FS_BUSY;
     CommonVolume *v=session_lookup(volume);Ext3FileHandle *h=opaque;
-    if(!valid(v) || !h || h->magic!=EXT3_HANDLE_MAGIC ||
+    if(!mounted_session(v) || !h || h->magic!=EXT3_HANDLE_MAGIC ||
        h->owner!=(uintptr_t)volume || !v->open_handles)
         return v2_leave_operation(IFS_FS_INVALID);
     h->magic=0u;--v->open_handles;v->host.release(v->host.context,h);
@@ -1912,7 +1916,7 @@ static int handles_close_dir(void *volume,void *opaque)
 {
     if(!v2_enter_operation())return IFS_FS_BUSY;
     CommonVolume *v=session_lookup(volume);Ext3DirectoryCursor *cursor=opaque;
-    if(!valid(v) || !cursor || cursor->magic!=EXT3_CURSOR_MAGIC ||
+    if(!mounted_session(v) || !cursor || cursor->magic!=EXT3_CURSOR_MAGIC ||
        cursor->owner!=(uintptr_t)volume || !v->open_handles)
         return v2_leave_operation(IFS_FS_INVALID);
     cursor->magic=0u;--v->open_handles;v->host.release(v->host.context,cursor);
