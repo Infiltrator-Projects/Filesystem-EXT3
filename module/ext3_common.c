@@ -1344,38 +1344,51 @@ static int guarded_alloc_remove(void *volume,const char *path)
     if(!v2_enter_operation())return IFS_FS_BUSY;
     return v2_leave_operation(alloc_remove(volume,path));
 }
-static int alloc_append(void *volume,const char *path,uint64_t pos,
-                       const void *data,uint32_t length)
+static int alloc_write_inode(CommonVolume *v,const IfsExt2Inode *inode,
+                             uint64_t pos,const void *data,uint32_t length)
 {
-    CommonVolume *v=session_lookup(volume);
     int rc=alloc_profile(v);if(rc!=IFS_FS_OK)return rc;
-    if(!data || !length || length>65536u)return IFS_FS_UNSUPPORTED;
-    void *work=scratch(v);if(!work)return IFS_FS_NO_MEMORY;
-    IfsExt2Inode inode;
-    rc=resolve(v,path,&inode,NULL,NULL,work);if(rc!=IFS_FS_OK)goto done;
-    if(ifs_ext2_inode_type(&inode)!=IFS_EXT2_NODE_REGULAR || inode.flags ||
-       pos>inode.size || inode.size>UINT32_MAX || pos>UINT32_MAX || length>UINT32_MAX-pos) {
-        rc=IFS_FS_UNSUPPORTED;goto done;
+    if(v->reloc_plan)return IFS_FS_BUSY;
+    if(!length)return IFS_FS_OK;
+    if(!data)return IFS_FS_INVALID;
+    if(!inode || ifs_ext2_inode_type(inode)!=IFS_EXT2_NODE_REGULAR ||
+       inode->flags || pos>UINT64_MAX-length ||
+       (pos+length-1u)/ALLOC_BS>UINT32_MAX)return IFS_FS_UNSUPPORTED;
+    const uint8_t *source=data;uint32_t remaining=length;uint64_t size=inode->size;
+    while(remaining){
+        uint32_t chunk=remaining>65536u?65536u:remaining;
+        AllocTxn t={.v=v,.hint=v->allocation_hint};
+        AllocPatch *ip=NULL;uint8_t *raw=NULL;
+        rc=alloc_inode(&t,inode->number,&ip,&raw);
+        if(rc==IFS_FS_OK && alloc_size_raw(raw)!=size)rc=IFS_FS_BUSY;
+        if(rc==IFS_FS_OK && alloc_u32(raw+112u))rc=IFS_FS_UNSUPPORTED;
+        if(rc==IFS_FS_OK && pos>size && size%ALLOC_BS){
+            AllocPatch *tail=NULL;
+            rc=alloc_lookup_logical(&t,ip,raw,(uint32_t)(size/ALLOC_BS),&tail);
+            if(rc==IFS_FS_OK && tail){
+                memset(tail->after+(uint32_t)(size%ALLOC_BS),0,
+                       ALLOC_BS-(uint32_t)(size%ALLOC_BS));tail->dirty=1;
+            }
+        }
+        uint64_t cursor=pos,end=pos+chunk;uint32_t left=chunk;
+        while(rc==IFS_FS_OK && left){
+            uint32_t logical=(uint32_t)(cursor/ALLOC_BS);
+            uint32_t skip=(uint32_t)(cursor%ALLOC_BS),take=ALLOC_BS-skip;
+            if(take>left)take=left;
+            AllocPatch *block=NULL;rc=alloc_data(&t,ip,raw,logical,&block);
+            if(rc!=IFS_FS_OK)break;
+            memcpy(block->after+skip,source+(cursor-pos),take);block->dirty=1;
+            cursor+=take;left-=take;
+        }
+        if(rc==IFS_FS_OK){
+            if(end>size)alloc_set_size_raw(raw,end);
+            ip->dirty=1;rc=alloc_commit(&t);
+        }
+        alloc_release(&t);if(rc!=IFS_FS_OK)return rc;
+        if(end>size)size=end;
+        pos=end;source+=chunk;remaining-=chunk;
     }
-    AllocTxn t={.v=v,.hint=v->allocation_hint};
-    AllocPatch *ip;uint8_t *raw;
-    rc=alloc_inode(&t,inode.number,&ip,&raw);if(rc!=IFS_FS_OK)goto release;
-    const uint8_t *src=data;uint32_t left=length;
-    while(left) {
-        uint32_t logical=(uint32_t)(pos/ALLOC_BS),skip=(uint32_t)(pos%ALLOC_BS);
-        uint32_t n=ALLOC_BS-skip;if(n>left)n=left;
-        AllocPatch *dp;
-        rc=alloc_data(&t,ip,raw,logical,&dp);if(rc!=IFS_FS_OK)goto release;
-        memcpy(dp->after+skip,src,n);dp->dirty=1;
-        pos+=n;src+=n;left-=n;
-    }
-    if(pos>inode.size)alloc_p32(raw+4,(uint32_t)pos);
-    ip->dirty=1;
-    rc=alloc_commit(&t);
-release:
-    alloc_release(&t);
-done:
-    unscratch(v,work);return rc;
+    return IFS_FS_OK;
 }
 static int alloc_resize_inode(CommonVolume *v,const IfsExt2Inode *inode,
                               uint64_t bytes)
@@ -1623,7 +1636,12 @@ static int guarded_write_file(void *v,const char *path,uint64_t pos,
 {
     if(!v2_enter_operation())return IFS_FS_BUSY;
     CommonVolume *mounted=session_lookup(v);
-    return v2_leave_operation(mounted && mounted->reloc_plan?IFS_FS_BUSY:alloc_append(v,path,pos,data,length));
+    if(!valid(mounted) || !path)return v2_leave_operation(IFS_FS_INVALID);
+    void *work=scratch(mounted);
+    if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    IfsExt2Inode inode;int rc=resolve(mounted,path,&inode,NULL,NULL,work);
+    if(rc==IFS_FS_OK)rc=alloc_write_inode(mounted,&inode,pos,data,length);
+    unscratch(mounted,work);return v2_leave_operation(rc);
 }
 
 /* Native volume relocation. The existing journal transaction owns data,
