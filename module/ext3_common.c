@@ -617,7 +617,7 @@ static int alloc_geometry(CommonVolume *v)
     if(f->block_size!=ALLOC_BS || f->inode_size!=256u ||
        f->first_data_block || f->blocks_per_group!=32768u ||
        f->inodes_per_group!=1024u || f->group_count>128u ||
-       f->descriptor_size!=32u || f->feature_compat!=4u ||
+       f->descriptor_size!=32u || (f->feature_compat!=4u && f->feature_compat!=6u) ||
        f->feature_incompat!=2u || f->feature_ro_compat!=2u ||
        f->state!=1u || f->super.first_inode!=11u ||
        v->host.logical_sector_bytes>ALLOC_BS)return IFS_FS_UNSUPPORTED;
@@ -683,7 +683,8 @@ static int journal_profile(const IfsFsHostRuntimeV2 *h,uint8_t sb[ALLOC_BS],
        alloc_u32(s+32)!=32768u || alloc_u32(s+36)!=32768u ||
        alloc_u32(s+40)!=1024u || alloc_u32(s+76)!=1u ||
        alloc_u32(s+84)!=11u || alloc_u16(s+88)!=256u ||
-       alloc_u32(s+92)!=4u || (alloc_u32(s+96)&~4u)!=2u ||
+       (alloc_u32(s+92)!=4u && alloc_u32(s+92)!=6u) ||
+       (alloc_u32(s+96)&~4u)!=2u ||
        alloc_u32(s+100)!=2u || alloc_u32(s+224)!=8u ||
        alloc_u32(s+268u)!=JBD_START || alloc_u32(s+316u)!=69u ||
        alloc_u32(s+332u)!=JBD_LENGTH*ALLOC_BS)
@@ -1006,6 +1007,36 @@ static int alloc_free_inode(AllocTxn *t,uint32_t n,int directory)
     alloc_p32(sb->after+1024u+16u,total+1u);sb->dirty=1;
     ++t->freed_inodes;return IFS_FS_OK;
 }
+static int xattr_block_valid(const uint8_t block[ALLOC_BS])
+{
+    if(ifs_ext2_validate_xattr_block(block,ALLOC_BS)!=IFS_EXT2_OK)return 0;
+    uint32_t offset=IFS_EXT2_XATTR_HEADER_SIZE;
+    while(alloc_u32(block+offset)){
+        uint32_t names=block[offset],value_offset=alloc_u16(block+offset+2u);
+        uint32_t values=alloc_u32(block+offset+8u),stored=alloc_u32(block+offset+12u);
+        uint32_t expected=ifs_ext2_xattr_entry_hash(block+offset+16u,names,
+                             values?block+value_offset:NULL,values);
+        if(stored && stored!=expected)return 0;
+        offset+=(16u+names+3u)&~3u;
+    }
+    uint32_t hash=0u;
+    return ifs_ext2_xattr_block_hash(block,ALLOC_BS,&hash)==IFS_EXT2_OK &&
+           (!alloc_u32(block+12u) || alloc_u32(block+12u)==hash);
+}
+static int xattr_release_block(AllocTxn *t,AllocPatch *ip,uint8_t *raw,
+                               uint32_t number)
+{
+    AllocPatch *old=NULL;int rc=alloc_checked(t,number,&old);
+    if(rc!=IFS_FS_OK)return rc;
+    if(!xattr_block_valid(old->before))return IFS_FS_CORRUPT;
+    uint32_t references=alloc_u32(old->before+4u);
+    if(references>1u){alloc_p32(old->after+4u,references-1u);old->dirty=1;}
+    else {rc=alloc_free_block(t,number);if(rc!=IFS_FS_OK)return rc;}
+    uint32_t sectors=alloc_u32(raw+28u);
+    if(sectors<8u)return IFS_FS_CORRUPT;
+    alloc_p32(raw+104u,0u);alloc_p32(raw+28u,sectors-8u);ip->dirty=1;
+    return IFS_FS_OK;
+}
 /* Allocate through the canonical direct/single/double/triple path.
  * i_blocks counts both data and indirect sectors, not logical length. */
 static int alloc_data(AllocTxn *t,AllocPatch *ip,uint8_t *raw,
@@ -1085,7 +1116,7 @@ static int alloc_shrink_inode(CommonVolume *v,uint32_t number,uint64_t minimum)
         AllocTxn t={.v=v,.hint=v->allocation_hint};AllocPatch *ip;uint8_t *raw;
         int rc=alloc_inode(&t,number,&ip,&raw);
         if(rc!=IFS_FS_OK){alloc_release(&t);return rc;}
-        if(alloc_u32(raw+104u) || (!alloc_regular_raw(raw) && alloc_u32(raw+108u)) ||
+        if((!alloc_regular_raw(raw) && alloc_u32(raw+108u)) ||
            alloc_u32(raw+112u)){alloc_release(&t);return IFS_FS_UNSUPPORTED;}
         uint64_t size=alloc_size_raw(raw);
         if(size<=minimum){alloc_release(&t);return size==minimum?IFS_FS_OK:IFS_FS_CORRUPT;}
@@ -1327,7 +1358,8 @@ static int alloc_remove(void *volume,const char *path)
         AllocTxn inspect={.v=v,.hint=v->allocation_hint};
         AllocPatch *ip=NULL;uint8_t *raw=NULL;
         rc=alloc_inode(&inspect,target.number,&ip,&raw);
-        if(rc==IFS_FS_OK)inline_symlink=alloc_u32(raw+28u)==0u;
+        if(rc==IFS_FS_OK){uint32_t attributes=alloc_u32(raw+104u);
+            inline_symlink=alloc_u32(raw+28u)==(attributes?8u:0u);}
         alloc_release(&inspect);if(rc!=IFS_FS_OK)goto done;
     }
     if(!inline_symlink)rc=alloc_shrink_inode(v,target.number,directory?ALLOC_BS:0u);
@@ -1345,11 +1377,15 @@ static int alloc_remove(void *volume,const char *path)
         alloc_p16(pr+26u,links-1u);pp->dirty=1;
     }
     if(inline_symlink){alloc_p32(tr+4u,0u);memset(tr+40u,0,60u);tp->dirty=1;}
+    if(alloc_u32(tr+104u)){
+        rc=xattr_release_block(&t,tp,tr,alloc_u32(tr+104u));
+        if(rc!=IFS_FS_OK)goto release;
+    }
     int pointers=0;for(unsigned i=0u;i<15u;++i)
         if(alloc_u32(tr+40u+4u*i))pointers=1;
     if((directory && alloc_u32(tr+4u)!=ALLOC_BS) ||
        (!directory && alloc_u32(tr+4u)) || alloc_u32(tr+28u) ||
-       alloc_u32(tr+104u) || alloc_u32(tr+112u) || pointers){
+       alloc_u32(tr+112u) || pointers){
         rc=IFS_FS_CORRUPT;goto release;
     }
     alloc_touch(v,pr,1);pp->dirty=1;
@@ -1431,7 +1467,7 @@ static int alloc_resize_inode(CommonVolume *v,const IfsExt2Inode *inode,
     if(bytes==inode->size)return IFS_FS_OK;
     AllocTxn t={.v=v,.hint=v->allocation_hint};AllocPatch *ip;uint8_t *raw;
     rc=alloc_inode(&t,inode->number,&ip,&raw);
-    if(rc==IFS_FS_OK && (alloc_u32(raw+104u) || alloc_u32(raw+112u)))
+    if(rc==IFS_FS_OK && alloc_u32(raw+112u))
         rc=IFS_FS_UNSUPPORTED;
     if(rc==IFS_FS_OK){alloc_set_size_raw(raw,bytes);alloc_touch(v,raw,1);
         ip->dirty=1;rc=alloc_commit(&t);}
@@ -1583,7 +1619,8 @@ static int alloc_rename(void *volume,const char *old_path,const char *new_path)
                 AllocTxn inspect={.v=v,.hint=v->allocation_hint};
                 AllocPatch *ip=NULL;uint8_t *raw=NULL;
                 rc=alloc_inode(&inspect,found.number,&ip,&raw);
-                if(rc==IFS_FS_OK)destination_inline=alloc_u32(raw+28u)==0u;
+                if(rc==IFS_FS_OK){uint32_t attributes=alloc_u32(raw+104u);
+                    destination_inline=alloc_u32(raw+28u)==(attributes?8u:0u);}
                 alloc_release(&inspect);if(rc!=IFS_FS_OK)goto done;
             }
             if(!destination_inline)
@@ -1640,11 +1677,15 @@ static int alloc_rename(void *volume,const char *old_path,const char *new_path)
         if(destination_inline){
             alloc_p32(draw+4u,0u);memset(draw+40u,0,60u);dp->dirty=1;
         }
+        if(alloc_u32(draw+104u)){
+            rc=xattr_release_block(&t,dp,draw,alloc_u32(draw+104u));
+            if(rc!=IFS_FS_OK)goto release;
+        }
         int pointers=0;for(unsigned i=0u;i<15u;++i)
             if(alloc_u32(draw+40u+4u*i))pointers=1;
         if((destination_directory && alloc_u32(draw+4u)!=ALLOC_BS) ||
            (!destination_directory && alloc_u32(draw+4u)) ||
-           alloc_u32(draw+28u) || alloc_u32(draw+104u) ||
+           alloc_u32(draw+28u) ||
            alloc_u32(draw+112u) || pointers){rc=IFS_FS_CORRUPT;goto release;}
         memset(draw,0,256u);dp->dirty=1;
         rc=alloc_free_inode(&t,destination_inode.number,destination_directory);
@@ -3068,6 +3109,272 @@ release:
 done:
     unscratch(v,work);return v2_leave_operation(rc);
 }
+enum { EXT3_XATTR_CREATE=1u,EXT3_XATTR_REPLACE=2u,EXT3_XATTR_ITEMS=254u };
+typedef struct {
+    uint8_t name_index,name_length;
+    const uint8_t *name,*value;
+    uint32_t value_length;
+} Ext3XattrItem;
+static int xattr_key(const char *key,uint8_t *index,const uint8_t **name,
+                     uint8_t *length)
+{
+    if(!key || !index || !name || !length)return IFS_FS_INVALID;
+    const char *suffix=NULL;
+    if(!strncmp(key,"user.",5u)){*index=1u;suffix=key+5u;}
+    else if(!strcmp(key,"system.posix_acl_access")){*index=2u;suffix="";}
+    else if(!strcmp(key,"system.posix_acl_default")){*index=3u;suffix="";}
+    else if(!strncmp(key,"trusted.",8u)){*index=4u;suffix=key+8u;}
+    else if(!strncmp(key,"security.",9u)){*index=6u;suffix=key+9u;}
+    else return IFS_FS_UNSUPPORTED;
+    size_t bytes=strnlen(suffix,256u);
+    if(bytes>255u || (!bytes && (*index==1u || *index==4u || *index==6u)))
+        return IFS_FS_INVALID;
+    *name=(const uint8_t *)suffix;*length=(uint8_t)bytes;return IFS_FS_OK;
+}
+static int xattr_collect(const uint8_t block[ALLOC_BS],Ext3XattrItem *items,
+                         uint32_t *count)
+{
+    if(!xattr_block_valid(block))return IFS_FS_CORRUPT;
+    uint32_t offset=IFS_EXT2_XATTR_HEADER_SIZE,used=0u;
+    while(alloc_u32(block+offset)){
+        if(used>=EXT3_XATTR_ITEMS)return IFS_FS_CORRUPT;
+        uint32_t names=block[offset],entry=(16u+names+3u)&~3u;
+        uint32_t value_offset=alloc_u16(block+offset+2u);
+        uint32_t value_bytes=alloc_u32(block+offset+8u);
+        items[used++]=(Ext3XattrItem){.name_index=block[offset+1u],
+            .name_length=(uint8_t)names,.name=block+offset+16u,
+            .value=value_bytes?block+value_offset:NULL,.value_length=value_bytes};
+        offset+=entry;
+    }
+    *count=used;return IFS_FS_OK;
+}
+static int xattr_find(const Ext3XattrItem *items,uint32_t count,uint8_t index,
+                      const uint8_t *name,uint8_t length)
+{
+    for(uint32_t i=0u;i<count;++i)
+        if(items[i].name_index==index && items[i].name_length==length &&
+           (!length || !memcmp(items[i].name,name,length)))return (int)i;
+    return -1;
+}
+static void xattr_sort(Ext3XattrItem *items,uint32_t count)
+{
+    for(uint32_t i=1u;i<count;++i){
+        Ext3XattrItem item=items[i];uint32_t at=i;
+        while(at && ifs_ext2_xattr_name_compare(item.name_index,item.name,
+                    item.name_length,items[at-1u].name_index,
+                    items[at-1u].name,items[at-1u].name_length)<0){
+            items[at]=items[at-1u];--at;
+        }
+        items[at]=item;
+    }
+}
+static int xattr_serialize(Ext3XattrItem *items,uint32_t count,
+                           uint8_t block[ALLOC_BS])
+{
+    memset(block,0,ALLOC_BS);alloc_p32(block,IFS_EXT2_XATTR_MAGIC);
+    alloc_p32(block+4u,1u);alloc_p32(block+8u,1u);xattr_sort(items,count);
+    uint32_t entry=IFS_EXT2_XATTR_HEADER_SIZE,value=ALLOC_BS;
+    for(uint32_t i=0u;i<count;++i){
+        uint32_t next=0u,next_value=0u;
+        IfsExt2Status st=ifs_ext2_xattr_packed_layout(ALLOC_BS,entry,
+            items[i].name_length,items[i].value_length,value,&next,&next_value);
+        if(st!=IFS_EXT2_OK)return st==IFS_EXT2_ERROR_NO_SPACE?
+            IFS_FS_NO_SPACE:IFS_FS_CORRUPT;
+        uint8_t *e=block+entry;e[0]=items[i].name_length;e[1]=items[i].name_index;
+        alloc_p16(e+2u,items[i].value_length?next_value:0u);
+        alloc_p32(e+8u,items[i].value_length);
+        if(items[i].name_length)memcpy(e+16u,items[i].name,items[i].name_length);
+        if(items[i].value_length)memcpy(block+next_value,items[i].value,
+                                        items[i].value_length);
+        alloc_p32(e+12u,ifs_ext2_xattr_entry_hash(items[i].name,
+                    items[i].name_length,items[i].value,items[i].value_length));
+        entry=next;value=next_value;
+    }
+    uint32_t hash=0u;
+    if(ifs_ext2_xattr_block_hash(block,ALLOC_BS,&hash)!=IFS_EXT2_OK)
+        return IFS_FS_CORRUPT;
+    alloc_p32(block+12u,hash);return IFS_FS_OK;
+}
+static int acl_valid(const void *data,uint32_t bytes)
+{
+    if(!data || bytes<IFS_EXT2_ACL_HEADER_SIZE || alloc_u32(data)!=1u)return 0;
+    int count=ifs_ext2_acl_count(bytes);if(count<3)return 0;
+    const uint8_t *cursor=(const uint8_t *)data+4u,*end=(const uint8_t *)data+bytes;
+    uint32_t state=0u,last_user=0u,last_group=0u;int named=0,groups=0,mask=0;
+    for(int i=0;i<count;++i){
+        if((size_t)(end-cursor)<4u)return 0;
+        uint32_t tag=alloc_u16(cursor),perm=alloc_u16(cursor+2u),step=4u;
+        if(perm>7u)return 0;
+        switch(tag){
+        case 1u:if(state || i)return 0;state=1u;break;
+        case 2u:{if(state!=1u || (size_t)(end-cursor)<8u)return 0;
+            uint32_t id=alloc_u32(cursor+4u);if(named && id<=last_user)return 0;
+            last_user=id;named=1;step=8u;break;}
+        case 4u:if(state!=1u)return 0;state=2u;break;
+        case 8u:{if(state!=2u || (size_t)(end-cursor)<8u)return 0;
+            uint32_t id=alloc_u32(cursor+4u);if(groups && id<=last_group)return 0;
+            last_group=id;groups=1;named=1;step=8u;break;}
+        case 16u:if(state!=2u || mask)return 0;mask=1;state=3u;break;
+        case 32u:
+            if((state!=2u && state!=3u) || i+1!=count || (named && !mask))
+                return 0;
+            state=4u;break;
+        default:return 0;
+        }
+        cursor+=step;
+    }
+    return cursor==end && state==4u;
+}
+static uint16_t acl_mode(const void *data,uint16_t mode)
+{
+    const uint8_t *cursor=(const uint8_t *)data+4u;
+    uint32_t owner=0u,group=0u,other=0u,mask=UINT32_MAX;
+    for(;;){
+        uint32_t tag=alloc_u16(cursor),perm=alloc_u16(cursor+2u);
+        if(tag==1u)owner=perm;else if(tag==4u)group=perm;
+        else if(tag==16u)mask=perm;else if(tag==32u){other=perm;break;}
+        cursor+=(tag==2u || tag==8u)?8u:4u;
+    }
+    if(mask!=UINT32_MAX)group=mask;
+    return (uint16_t)((mode&~0777u)|(owner<<6u)|(group<<3u)|other);
+}
+static int xattr_enable_backups(CommonVolume *v)
+{
+    if(v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR)return IFS_FS_OK;
+    for(uint32_t pass=v->media.fs.group_count;pass>1u;--pass){
+        AllocTxn t={.v=v,.hint=v->allocation_hint};AllocPatch *block=NULL;
+        int rc=alloc_patch(&t,(pass-1u)*32768u,&block);
+        if(rc==IFS_FS_OK){
+            if(alloc_u16(block->after+56u)!=0xef53u)rc=IFS_FS_CORRUPT;
+            else{alloc_p32(block->after+92u,alloc_u32(block->after+92u)|
+                 IFS_EXT2_FEATURE_COMPAT_EXT_ATTR);block->dirty=1;rc=alloc_commit(&t);}
+        }
+        alloc_release(&t);if(rc!=IFS_FS_OK)return rc;
+    }
+    return IFS_FS_OK;
+}
+static int metadata_get_xattr_locked(CommonVolume *v,const char *path,
+                                     const char *key,void *data,
+                                     uint32_t capacity,uint32_t *bytes)
+{
+    if(!bytes || !path || !key || (!data && capacity))return IFS_FS_INVALID;
+    *bytes=0u;uint8_t index,length;const uint8_t *name;
+    int rc=xattr_key(key,&index,&name,&length);if(rc!=IFS_FS_OK)return rc;
+    void *work=scratch(v);if(!work)return IFS_FS_NO_MEMORY;
+    IfsExt2Inode inode;rc=resolve(v,path,&inode,NULL,NULL,work);
+    if(rc!=IFS_FS_OK)goto done;
+    AllocTxn inspect={.v=v,.hint=v->allocation_hint};AllocPatch *ip=NULL;
+    uint8_t *raw=NULL;rc=alloc_inode(&inspect,inode.number,&ip,&raw);
+    uint32_t number=rc==IFS_FS_OK?alloc_u32(raw+104u):0u;
+    if(rc==IFS_FS_OK && !number)rc=IFS_FS_NOT_FOUND;
+    if(rc==IFS_FS_OK && !(v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR))
+        rc=IFS_FS_CORRUPT;
+    AllocPatch *block=NULL;if(rc==IFS_FS_OK)rc=alloc_checked(&inspect,number,&block);
+    Ext3XattrItem items[EXT3_XATTR_ITEMS];uint32_t count=0u;
+    if(rc==IFS_FS_OK)rc=xattr_collect(block->before,items,&count);
+    int found=rc==IFS_FS_OK?xattr_find(items,count,index,name,length):-1;
+    if(rc==IFS_FS_OK && found<0)rc=IFS_FS_NOT_FOUND;
+    if(rc==IFS_FS_OK){
+        *bytes=items[found].value_length;
+        if(capacity<*bytes)rc=IFS_FS_NO_SPACE;
+        else if(*bytes)memcpy(data,items[found].value,*bytes);
+    }
+    alloc_release(&inspect);
+done:
+    unscratch(v,work);return rc;
+}
+static int metadata_get_xattr(void *volume,const char *path,const char *key,
+                              void *data,uint32_t capacity,uint32_t *bytes)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);int rc=valid(v)?
+        metadata_get_xattr_locked(v,path,key,data,capacity,bytes):IFS_FS_INVALID;
+    return v2_leave_operation(rc);
+}
+static int metadata_change_xattr(void *volume,const char *path,const char *key,
+                                 const void *data,uint32_t bytes,uint32_t flags,
+                                 int remove)
+{
+    if((!data && bytes) || (flags&~(EXT3_XATTR_CREATE|EXT3_XATTR_REPLACE)) ||
+       flags==(EXT3_XATTR_CREATE|EXT3_XATTR_REPLACE))return IFS_FS_INVALID;
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    CommonVolume *v=session_lookup(volume);int rc=alloc_profile(v);
+    if(rc!=IFS_FS_OK || !path || !key){if(rc==IFS_FS_OK)rc=IFS_FS_INVALID;
+        return v2_leave_operation(rc);}
+    if(v->reloc_plan)return v2_leave_operation(IFS_FS_BUSY);
+    uint8_t index,length;const uint8_t *name;
+    rc=xattr_key(key,&index,&name,&length);if(rc!=IFS_FS_OK)return v2_leave_operation(rc);
+    if(!remove && (index==2u || index==3u) && !acl_valid(data,bytes))
+        return v2_leave_operation(IFS_FS_INVALID);
+    if(!remove && !(v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR)){
+        rc=xattr_enable_backups(v);if(rc!=IFS_FS_OK)return v2_leave_operation(rc);
+    }
+    void *work=scratch(v);if(!work)return v2_leave_operation(IFS_FS_NO_MEMORY);
+    IfsExt2Inode inode;rc=resolve(v,path,&inode,NULL,NULL,work);
+    if(rc!=IFS_FS_OK)goto done;
+    if(index==3u && ifs_ext2_inode_type(&inode)!=IFS_EXT2_NODE_DIRECTORY){
+        rc=IFS_FS_ACCESS;goto done;}
+    AllocTxn t={.v=v,.hint=v->allocation_hint};AllocPatch *ip=NULL,*old=NULL,*fresh=NULL;
+    uint8_t *raw=NULL;Ext3XattrItem items[EXT3_XATTR_ITEMS];uint32_t count=0u;
+    rc=alloc_inode(&t,inode.number,&ip,&raw);if(rc!=IFS_FS_OK)goto release;
+    uint32_t old_number=alloc_u32(raw+104u);
+    if(old_number){
+        if(!(v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR)){
+            rc=IFS_FS_CORRUPT;goto release;}
+        rc=alloc_checked(&t,old_number,&old);if(rc!=IFS_FS_OK)goto release;
+        rc=xattr_collect(old->before,items,&count);if(rc!=IFS_FS_OK)goto release;
+    }
+    int found=xattr_find(items,count,index,name,length);
+    if(remove && found<0){rc=IFS_FS_OK;goto release;}
+    if((flags&EXT3_XATTR_CREATE) && found>=0){rc=IFS_FS_EXISTS;goto release;}
+    if((flags&EXT3_XATTR_REPLACE) && found<0){rc=IFS_FS_NOT_FOUND;goto release;}
+    if(remove){for(uint32_t i=(uint32_t)found+1u;i<count;++i)items[i-1u]=items[i];--count;}
+    else if(found<0){if(count>=EXT3_XATTR_ITEMS){rc=IFS_FS_NO_SPACE;goto release;}
+        found=(int)count++;}
+    if(!remove)items[found]=(Ext3XattrItem){.name_index=index,.name_length=length,
+        .name=name,.value=data,.value_length=bytes};
+    uint32_t new_number=0u;
+    if(count){
+        rc=alloc_new(&t,0,&new_number);if(rc!=IFS_FS_OK)goto release;
+        rc=alloc_patch(&t,new_number,&fresh);if(rc!=IFS_FS_OK)goto release;
+        rc=xattr_serialize(items,count,fresh->after);if(rc!=IFS_FS_OK)goto release;
+        fresh->dirty=1;
+    }
+    if(old_number){rc=xattr_release_block(&t,ip,raw,old_number);if(rc!=IFS_FS_OK)goto release;}
+    if(count){
+        alloc_p32(raw+104u,new_number);uint32_t sectors=alloc_u32(raw+28u);
+        if(sectors>UINT32_MAX-8u){rc=IFS_FS_NO_SPACE;goto release;}
+        alloc_p32(raw+28u,sectors+8u);
+        AllocPatch *sb=NULL;rc=alloc_patch(&t,0u,&sb);if(rc!=IFS_FS_OK)goto release;
+        alloc_p32(sb->after+1024u+92u,alloc_u32(sb->after+1024u+92u)|
+                  IFS_EXT2_FEATURE_COMPAT_EXT_ATTR);sb->dirty=1;
+    }
+    if(!remove && index==2u)alloc_p16(raw,acl_mode(data,alloc_u16(raw)));
+    alloc_touch(v,raw,0);ip->dirty=1;rc=alloc_commit(&t);
+    if(rc==IFS_FS_OK && count){v->media.fs.feature_compat|=IFS_EXT2_FEATURE_COMPAT_EXT_ATTR;
+        v->media.fs.super.feature_compat|=IFS_EXT2_FEATURE_COMPAT_EXT_ATTR;}
+release:
+    alloc_release(&t);
+done:
+    unscratch(v,work);return v2_leave_operation(rc);
+}
+static int metadata_set_xattr(void *volume,const char *path,const char *key,
+                              const void *data,uint32_t bytes,uint32_t flags)
+{
+    return metadata_change_xattr(volume,path,key,data,bytes,flags,0);
+}
+static int metadata_get_acl(void *volume,const char *path,void *data,
+                            uint32_t capacity,uint32_t *bytes)
+{
+    return metadata_get_xattr(volume,path,"system.posix_acl_access",data,capacity,bytes);
+}
+static int metadata_set_acl(void *volume,const char *path,const void *data,
+                            uint32_t bytes)
+{
+    if((!data && bytes) || (data && !bytes))return IFS_FS_INVALID;
+    return metadata_change_xattr(volume,path,"system.posix_acl_access",
+                                 data,bytes,0u,!data);
+}
 #endif
 static const IfsFsMetadataOpsV2 metadata_group={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_group),
@@ -3075,12 +3382,16 @@ static const IfsFsMetadataOpsV2 metadata_group={
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
              |IFS_FS_META_SET_TIMES|IFS_FS_META_SET_MODE|
               IFS_FS_META_SYMLINK|IFS_FS_META_READLINK|IFS_FS_META_HARDLINK
+             |IFS_FS_META_GET_XATTR|IFS_FS_META_SET_XATTR|
+              IFS_FS_META_GET_ACL|IFS_FS_META_SET_ACL
 #endif
              },
     .get=metadata_get
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
     ,.set=metadata_set,.symlink=metadata_symlink,.readlink=metadata_readlink,
-     .hardlink=metadata_hardlink
+     .hardlink=metadata_hardlink,.get_xattr=metadata_get_xattr,
+     .set_xattr=metadata_set_xattr,.get_acl=metadata_get_acl,
+     .set_acl=metadata_set_acl
 #endif
 };
 
