@@ -580,6 +580,10 @@ typedef struct {
     unsigned count;
     uint32_t blocks,inodes,freed_blocks,freed_inodes,hint;
 } AllocTxn;
+static int xattr_inherit(AllocTxn *t,const uint8_t *parent_raw,
+                         AllocPatch *child_inode,uint8_t *child_raw,
+                         int directory);
+static int xattr_chmod(AllocTxn *t,AllocPatch *inode,uint8_t *raw,uint16_t mode);
 static uint32_t alloc_u16(const uint8_t *p)
 {return (uint32_t)p[0]|((uint32_t)p[1]<<8);}
 static uint32_t alloc_u32(const uint8_t *p)
@@ -1183,6 +1187,8 @@ static int alloc_create(void *volume,const char *path,uint32_t type)
         if(now<=UINT32_MAX){alloc_p32(fr+8u,(uint32_t)now);
             alloc_p32(fr+12u,(uint32_t)now);alloc_p32(fr+16u,(uint32_t)now);}
     }
+    rc=xattr_inherit(&t,rr,fp,fr,type==IFS_FS_ENTRY_DIRECTORY);
+    if(rc!=IFS_FS_OK)goto release;
     /* Directory links, initial dot records, allocation and the parent
      * entry are one native JBD transaction. No intermediate namespace is
      * made durable, and each descriptor's used-directory count is exact. */
@@ -2971,8 +2977,10 @@ static int metadata_set(void *volume,const char *path,const IfsFsMetadataV2 *in)
         rc=metadata_time(in->changed_ns,&seconds);if(rc!=IFS_FS_OK)goto release;
         alloc_p32(raw+12u,seconds);
     }
-    if(in->mask&IFS_FS_METADATA_MODE)
+    if(in->mask&IFS_FS_METADATA_MODE){
+        rc=xattr_chmod(&t,ip,raw,(uint16_t)in->mode);if(rc!=IFS_FS_OK)goto release;
         alloc_p16(raw,(alloc_u16(raw)&0170000u)|(in->mode&07777u));
+    }
     if(in->mask&IFS_FS_METADATA_OWNER){
         alloc_p16(raw+2u,in->owner);alloc_p16(raw+120u,in->owner>>16);
     }
@@ -3237,6 +3245,92 @@ static uint16_t acl_mode(const void *data,uint16_t mode)
     }
     if(mask!=UINT32_MAX)group=mask;
     return (uint16_t)((mode&~0777u)|(owner<<6u)|(group<<3u)|other);
+}
+static void acl_create_mask(uint8_t *acl,uint16_t requested)
+{
+    uint8_t *cursor=acl+4u;
+    for(;;){
+        uint32_t tag=alloc_u16(cursor),perm=alloc_u16(cursor+2u);
+        if(tag==1u)perm&=(requested>>6u)&7u;
+        else if(tag==4u || tag==16u)perm&=(requested>>3u)&7u;
+        else if(tag==32u)perm&=requested&7u;
+        alloc_p16(cursor+2u,perm);
+        if(tag==32u)break;
+        cursor+=(tag==2u || tag==8u)?8u:4u;
+    }
+}
+static int xattr_inherit(AllocTxn *t,const uint8_t *parent_raw,
+                         AllocPatch *child_inode,uint8_t *child_raw,
+                         int directory)
+{
+    uint32_t parent_block=alloc_u32(parent_raw+104u);
+    if(!parent_block)return IFS_FS_OK;
+    if(!(t->v->media.fs.feature_compat&IFS_EXT2_FEATURE_COMPAT_EXT_ATTR))
+        return IFS_FS_CORRUPT;
+    AllocPatch *attributes=NULL;int rc=alloc_checked(t,parent_block,&attributes);
+    if(rc!=IFS_FS_OK)return rc;
+    Ext3XattrItem parent[EXT3_XATTR_ITEMS];uint32_t count=0u;
+    rc=xattr_collect(attributes->before,parent,&count);if(rc!=IFS_FS_OK)return rc;
+    int found=xattr_find(parent,count,3u,NULL,0u);if(found<0)return IFS_FS_OK;
+    if(parent[found].value_length>ALLOC_BS ||
+       !acl_valid(parent[found].value,parent[found].value_length))
+        return IFS_FS_CORRUPT;
+    uint8_t access[ALLOC_BS];
+    memcpy(access,parent[found].value,parent[found].value_length);
+    acl_create_mask(access,alloc_u16(child_raw));
+    Ext3XattrItem inherited[2u]={{.name_index=2u,.value=access,
+        .value_length=parent[found].value_length}};
+    uint32_t inherited_count=1u;
+    if(directory)inherited[inherited_count++]=(Ext3XattrItem){.name_index=3u,
+        .value=parent[found].value,.value_length=parent[found].value_length};
+    uint32_t number=0u;AllocPatch *block=NULL;
+    rc=alloc_new(t,0,&number);if(rc!=IFS_FS_OK)return rc;
+    rc=alloc_patch(t,number,&block);if(rc!=IFS_FS_OK)return rc;
+    rc=xattr_serialize(inherited,inherited_count,block->after);
+    if(rc!=IFS_FS_OK)return rc;
+    block->dirty=1;alloc_p32(child_raw+104u,number);
+    uint32_t sectors=alloc_u32(child_raw+28u);
+    if(sectors>UINT32_MAX-8u)return IFS_FS_NO_SPACE;
+    alloc_p32(child_raw+28u,sectors+8u);
+    alloc_p16(child_raw,acl_mode(access,alloc_u16(child_raw)));
+    child_inode->dirty=1;return IFS_FS_OK;
+}
+static void acl_chmod(uint8_t *acl,uint16_t mode)
+{
+    uint8_t *cursor=acl+4u,*group=NULL,*mask=NULL;
+    for(;;){
+        uint32_t tag=alloc_u16(cursor);
+        if(tag==1u)alloc_p16(cursor+2u,(mode>>6u)&7u);
+        else if(tag==4u)group=cursor;
+        else if(tag==16u)mask=cursor;
+        else if(tag==32u){alloc_p16(cursor+2u,mode&7u);break;}
+        cursor+=(tag==2u || tag==8u)?8u:4u;
+    }
+    alloc_p16((mask?mask:group)+2u,(mode>>3u)&7u);
+}
+static int xattr_chmod(AllocTxn *t,AllocPatch *inode,uint8_t *raw,uint16_t mode)
+{
+    uint32_t old_number=alloc_u32(raw+104u);if(!old_number)return IFS_FS_OK;
+    AllocPatch *old=NULL;int rc=alloc_checked(t,old_number,&old);
+    if(rc!=IFS_FS_OK)return rc;
+    Ext3XattrItem items[EXT3_XATTR_ITEMS];uint32_t count=0u;
+    rc=xattr_collect(old->before,items,&count);if(rc!=IFS_FS_OK)return rc;
+    int found=xattr_find(items,count,2u,NULL,0u);if(found<0)return IFS_FS_OK;
+    if(items[found].value_length>ALLOC_BS ||
+       !acl_valid(items[found].value,items[found].value_length))
+        return IFS_FS_CORRUPT;
+    uint8_t access[ALLOC_BS];
+    memcpy(access,items[found].value,items[found].value_length);
+    acl_chmod(access,mode);items[found].value=access;
+    uint32_t new_number=0u;AllocPatch *fresh=NULL;
+    rc=alloc_new(t,0,&new_number);if(rc!=IFS_FS_OK)return rc;
+    rc=alloc_patch(t,new_number,&fresh);if(rc!=IFS_FS_OK)return rc;
+    rc=xattr_serialize(items,count,fresh->after);if(rc!=IFS_FS_OK)return rc;
+    fresh->dirty=1;rc=xattr_release_block(t,inode,raw,old_number);
+    if(rc!=IFS_FS_OK)return rc;
+    alloc_p32(raw+104u,new_number);uint32_t sectors=alloc_u32(raw+28u);
+    if(sectors>UINT32_MAX-8u)return IFS_FS_NO_SPACE;
+    alloc_p32(raw+28u,sectors+8u);inode->dirty=1;return IFS_FS_OK;
 }
 static int xattr_enable_backups(CommonVolume *v)
 {
