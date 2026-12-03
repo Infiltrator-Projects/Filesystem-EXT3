@@ -2461,14 +2461,13 @@ static void guarded_reloc_release(void *volume,void *plan)
 #endif
 
 /* Expose the canonical EXT2 block map through Common V2. */
-static int emit_extent(const IfsFsExtentV2 *run,uint64_t first,
-                       uint64_t *index,IfsFsExtentV2 *out,uint32_t cap,
-                       uint32_t *count)
+static void emit_extent(const IfsFsExtentV2 *run,uint64_t first,
+                        uint64_t *index,IfsFsExtentV2 *out,uint32_t cap,
+                        uint32_t *count)
 {
-    if(!run->length)return 0;
-    if((*index)++<first)return 0;
-    out[(*count)++]=*run;
-    return *count==cap;
+    if(!run->length)return;
+    if(*index>=first && *count<cap)out[(*count)++]=*run;
+    ++*index;
 }
 static int extent_map(void *volume, const char *path, uint64_t first_extent,
                       IfsFsExtentV2 *extents, uint32_t capacity,
@@ -2490,7 +2489,8 @@ static int extent_map(void *volume, const char *path, uint64_t first_extent,
     if(type!=IFS_EXT2_NODE_REGULAR && type!=IFS_EXT2_NODE_DIRECTORY) {
         rc=IFS_FS_UNSUPPORTED;goto done;
     }
-    const uint32_t unit=v->media.fs.block_size;
+    const uint64_t unit=v->media.fs.block_size;
+    if(!unit){rc=IFS_FS_CORRUPT;goto done;}
     const uint64_t blocks=inode.size/unit+(inode.size%unit!=0u);
     if(blocks>UINT32_MAX){rc=IFS_FS_UNSUPPORTED;goto done;}
     /* V2 maps logical file bytes, not allocated padding past EOF.
@@ -2504,30 +2504,32 @@ static int extent_map(void *volume, const char *path, uint64_t first_extent,
         IfsExt2Status st=ifs_ext2_map_file_block(&v->media.fs,&inode,
             (ifs_ext2_u32)logical,&physical,&hole,work,unit);
         if(st!=IFS_EXT2_OK){rc=status(st);goto done;}
+        const uint64_t off=logical*unit;
+        const uint64_t bytes=inode.size-off<unit?inode.size-off:unit;
         if(hole) {
             if(type==IFS_EXT2_NODE_DIRECTORY){rc=IFS_FS_CORRUPT;goto done;}
-            if(emit_extent(&run,first_extent,&index,extents,capacity,&count))
-                goto complete;
-            run=(IfsFsExtentV2){0};continue;
+            if((run.flags&IFS_FS_EXTENT_HOLE) &&
+               run.logical_offset+run.length==off){run.length+=bytes;continue;}
+            emit_extent(&run,first_extent,&index,extents,capacity,&count);
+            run=(IfsFsExtentV2){.logical_offset=off,.length=bytes,
+                                .flags=IFS_FS_EXTENT_HOLE};continue;
         }
-        st=ifs_ext2_validate_allocated_data_block(&v->media.fs,physical,work,unit);
+        st=ifs_ext2_validate_allocated_data_block(&v->media.fs,physical,work,
+                                                   (uint32_t)unit);
         if(st!=IFS_EXT2_OK){rc=status(st);goto done;}
         if(physical>UINT64_MAX/unit){rc=IFS_FS_CORRUPT;goto done;}
-        const uint64_t off=logical*unit,at=physical*unit;
-        const uint64_t bytes=inode.size-off<unit?inode.size-off:unit;
+        const uint64_t at=physical*unit;
         if(at>v->host.volume_bytes || bytes>v->host.volume_bytes-at) {
             rc=IFS_FS_CORRUPT;goto done;
         }
-        if(run.length && run.logical_offset+run.length==off &&
+        if(run.length && !run.flags && run.logical_offset+run.length==off &&
            run.physical_offset+run.length==at) {
             run.length+=bytes;continue;
         }
-        if(emit_extent(&run,first_extent,&index,extents,capacity,&count))
-            goto complete;
+        emit_extent(&run,first_extent,&index,extents,capacity,&count);
         run=(IfsFsExtentV2){.logical_offset=off,.physical_offset=at,.length=bytes};
     }
-    (void)emit_extent(&run,first_extent,&index,extents,capacity,&count);
-complete:
+    emit_extent(&run,first_extent,&index,extents,capacity,&count);
     *written=count;
     rc=count?IFS_FS_OK:IFS_FS_END;
 done:
