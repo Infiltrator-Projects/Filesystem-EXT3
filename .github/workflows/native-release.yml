@@ -17,17 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Install portable filesystem qualification dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev e2fsprogs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config jq libssl-dev libsqlite3-dev dpkg-dev e2fsprogs
       - name: Build exact source-owned portable V2 DEB and source-first RUN
         run: |
           set -euo pipefail
-          python3 standalone/release.py release
+          cmake -S . -B "$RUNNER_TEMP/qualification" -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/qualification" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/qualification" --output-on-failure
+          bash standalone/release.sh release
           bootstrap="$(find dist -maxdepth 1 -type f -name '*.run' -print -quit)"
           test -s "$bootstrap"
           test "$(wc -c < "$bootstrap")" -lt 8192
           if grep -aF '__IFS_SOURCE_PAYLOAD_BELOW__' "$bootstrap"; then exit 1; fi
           grep -F "$GITHUB_SHA" "$bootstrap"
-          python3 standalone/check-package.py dist/*.deb --profile portable
+          bash standalone/check-package.sh dist/*.deb --profile portable
           test "$(find dist -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
           test "$(find dist -maxdepth 1 -name '*.run' | wc -l)" -eq 1
           work="$RUNNER_TEMP/portable-root"
