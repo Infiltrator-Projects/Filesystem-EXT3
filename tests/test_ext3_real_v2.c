@@ -114,7 +114,10 @@ int main(int argc,char **argv)
         char expected_label[17]={0},actual_label[17]={0};
         uint32_t label_bytes=UINT32_MAX;
         ENSURE(pread(d[i].fd,expected_label,16u,1024u+0x78u)==16);
-        ENSURE(volume->label && !volume->set_label &&
+        /* The hosted API has writers. Foreign 1 KiB media must reject them. */
+        ENSURE(volume->set_label &&
+               volume->set_label(handles[i],"DENIED")==IFS_FS_UNSUPPORTED);
+        ENSURE(volume->label &&
                volume->label(handles[i],actual_label,sizeof(actual_label),&label_bytes)==IFS_FS_OK &&
                label_bytes==strlen(expected_label) && !strcmp(actual_label,expected_label));
         if (label_bytes) {
@@ -129,10 +132,16 @@ int main(int argc,char **argv)
                entry.size_bytes==sizeof(expected)-1u);
         const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
-        ENSURE(meta && meta->get && !meta->set &&
-               meta->header.capabilities==IFS_FS_META_GET_MODE);
+        const uint64_t required=IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES;
+        ENSURE(meta && meta->get && meta->set &&
+               (meta->header.capabilities & required)==required);
+        const IfsFsMetadataV2 update={.structure_bytes=sizeof(update),
+            .mask=IFS_FS_METADATA_MODE,.mode=0600u};
+        ENSURE(meta->set(handles[i],"/boot/kernel.bin",&update)==IFS_FS_UNSUPPORTED);
         ENSURE(meta->get(handles[i],"/boot/kernel.bin",&metadata)==IFS_FS_OK &&
-               metadata.mask==IFS_FS_META_GET_MODE &&
+               metadata.mask==(IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|
+                   IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED|IFS_FS_METADATA_MODIFIED|
+                   IFS_FS_METADATA_ATTRIBUTES) &&
                (metadata.mode&0170000u)==0100000u);
         ENSURE(meta->get(handles[i],"/boot",&metadata)==IFS_FS_OK &&
                (metadata.mode&0170000u)==0040000u);
