@@ -19,28 +19,6 @@ FetchContent_MakeAvailable(infiltratr_common)
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 # Source-owned journal-checked EXT3 namespace engine with an embedded
 # freestanding, no-libc Common V2 firmware profile.
-if(NOT CMAKE_OBJCOPY)
- find_program(CMAKE_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
-endif()
-set(EXT3_FIRMWARE_DIR "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-set(EXT3_FIRMWARE_ELF "${EXT3_FIRMWARE_DIR}/EXT3.so")
-add_custom_command(OUTPUT "${EXT3_FIRMWARE_ELF}"
- COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
-   -B "${EXT3_FIRMWARE_DIR}" -DCMAKE_BUILD_TYPE=Release
-   "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-   "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
- COMMAND "${CMAKE_COMMAND}" --build "${EXT3_FIRMWARE_DIR}" --parallel 2
- DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c
-   module/ext3_common.c
-   native/filesystems/ext3/reader/core/ext2_core.c
-   native/filesystems/ext3/reader/core/ext2_engine.c
-   native/filesystems/ext3/reader/core/ext2_core.h
-   native/filesystems/ext3/reader/core/ext2_engine.h
-   native/filesystems/ext3/reader/module/ext2_module.c
-   native/filesystems/ext3/reader/module/ext2_module.h
-   "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
- VERBATIM)
-add_custom_target(ext3-firmware-elf DEPENDS "${EXT3_FIRMWARE_ELF}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h" "#define LD_VERSION \"1.0.0\"\n")
 set(EXT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/migration/defragmenter/native")
 set_source_files_properties("${EXT_SRC}/ext_worker.c" PROPERTIES
@@ -76,12 +54,6 @@ foreach(kind IN ITEMS ext3)
   native/filesystems/ext3/reader/module/ext2_module.c)
  set_target_properties(ext-${kind}-driver PROPERTIES PREFIX "" OUTPUT_NAME "${module_name}" SUFFIX ".so"
   C_VISIBILITY_PRESET hidden)
- add_dependencies(ext-${kind}-driver ext3-firmware-elf)
- set_property(TARGET ext-${kind}-driver APPEND PROPERTY LINK_DEPENDS "${EXT3_FIRMWARE_ELF}")
- add_custom_command(TARGET ext-${kind}-driver POST_BUILD
-   COMMAND "${CMAKE_OBJCOPY}" --add-section ".infiltrator_boot=${EXT3_FIRMWARE_ELF}"
-     --set-section-flags .infiltrator_boot=readonly
-     "$<TARGET_FILE:ext-${kind}-driver>" VERBATIM)
 
  target_compile_definitions(ext-${kind}-driver PRIVATE
   _GNU_SOURCE _FILE_OFFSET_BITS=64 IFS_EXT_FORMAT_ID="${kind}"
@@ -95,7 +67,27 @@ foreach(kind IN ITEMS ext3)
   "${EXT_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/include" "${CMAKE_CURRENT_SOURCE_DIR}/compat"
   "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}"
   "${infiltratr_common_SOURCE_DIR}/include")
- target_link_libraries(ext-${kind}-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+ # One standalone Common V2 ELF. Boot supplies a read-only host at run time.
+ target_sources(ext-${kind}-driver PRIVATE module/standalone.c)
+ set_source_files_properties(module/standalone.c PROPERTIES COMPILE_OPTIONS "-fno-lto")
+ set_target_properties(ext-${kind}-driver PROPERTIES NO_SONAME TRUE)
+ target_include_directories(ext-${kind}-driver PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
+ target_compile_options(ext-${kind}-driver PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+   -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+ # GCC training and sanitizer runs use compiler instrumentation. Never install
+# those temporary objects. The final profile-use build must pass the ELF audit.
+if("${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "-f(profile-generate|sanitize)")
+  set(IFS_TEST_INSTRUMENTED TRUE)
+  target_link_options(ext-${kind}-driver PRIVATE -Wl,-Bsymbolic)
+  install(CODE [[message(FATAL_ERROR "Instrumented test output cannot be installed")]])
+else()
+  target_link_options(ext-${kind}-driver PRIVATE
+     -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+     -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
+   add_custom_command(TARGET ext-${kind}-driver POST_BUILD
+     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:ext-${kind}-driver>"
+     VERBATIM)
+endif()
  if(BUILD_TESTING)
   add_executable(ext-${kind}-module-test tests/test_module.c)
   target_compile_definitions(ext-${kind}-module-test PRIVATE IFS_EXT_FORMAT_ID="${kind}")

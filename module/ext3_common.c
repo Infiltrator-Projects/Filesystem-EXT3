@@ -11,7 +11,7 @@ static const char ifs_ext3_v2_identity[] = "IFS-MODULE:ext3:common2";
 #include <string.h>
 #include <stdatomic.h>
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
-#include <openssl/evp.h>
+#include "fs_digest.h"
 #endif
 
 /* Serialize access to the native engine and the session table. The V2
@@ -1993,7 +1993,7 @@ static int reloc_claim(RelocScan *s,uint32_t n)
  * Every pointer outside the logical file length must be zero. This prevents
  * moving an ambiguous or cross-linked allocation, even on a corrupt image. */
 static int reloc_tree(RelocScan *s,uint32_t n,unsigned depth,uint64_t need,
-                      int holes,EVP_MD_CTX *md,uint32_t *count)
+                      int holes,FsDigest *md,uint32_t *count)
 {
     if(!need)return n?IFS_FS_CORRUPT:IFS_FS_OK;
     if(reloc_cancel(s->v))return IFS_FS_BUSY;
@@ -2002,7 +2002,7 @@ static int reloc_tree(RelocScan *s,uint32_t n,unsigned depth,uint64_t need,
         if(md){
             static const uint8_t zero[ALLOC_BS]={0};
             for(uint64_t i=0u;i<need;++i)
-                if(EVP_DigestUpdate(md,zero,sizeof(zero))!=1)return IFS_FS_IO_ERROR;
+                fs_digest_update(md,zero,sizeof(zero));
         }
         return IFS_FS_OK;
     }
@@ -2012,8 +2012,8 @@ static int reloc_tree(RelocScan *s,uint32_t n,unsigned depth,uint64_t need,
     rc=jread(&s->v->host,n,block);if(rc!=IFS_FS_OK)return rc;
     if(!depth) {
         if(need!=1u)return IFS_FS_CORRUPT;
-        return !md || EVP_DigestUpdate(md,block,sizeof(block))==1?
-            IFS_FS_OK:IFS_FS_IO_ERROR;
+        if(md)fs_digest_update(md,block,sizeof(block));
+        return IFS_FS_OK;
     }
     uint64_t span=1u;
     for(unsigned i=1;i<depth;++i)span*=1024u;
@@ -2056,23 +2056,16 @@ static int reloc_inode(RelocScan *s,const IfsExt2Inode *inode,RelocFile *file)
     if(type==IFS_EXT2_NODE_SYMLINK && alloc_u32(raw+28u)==xattr_blocks*8u){
         if(inode->size>60u)return IFS_FS_CORRUPT;
         if(file){
-            unsigned length=0u;file->inode=n;file->size=inode->size;file->blocks=0u;
-            EVP_MD_CTX *fast=EVP_MD_CTX_new();
-            if(!fast || EVP_DigestInit_ex(fast,EVP_sha256(),NULL)!=1 ||
-               EVP_DigestUpdate(fast,raw+40u,(size_t)inode->size)!=1 ||
-               EVP_DigestFinal_ex(fast,file->digest,&length)!=1 || length!=32u){
-                EVP_MD_CTX_free(fast);return IFS_FS_IO_ERROR;
-            }
-            EVP_MD_CTX_free(fast);
+            file->inode=n;file->size=inode->size;file->blocks=0u;
+            if(!fs_digest(raw+40u,(size_t)inode->size,file->digest))return IFS_FS_IO_ERROR;
         }
         return IFS_FS_OK;
     }
     uint64_t left=(inode->size+ALLOC_BS-1u)/ALLOC_BS;
     uint32_t count=0;
-    EVP_MD_CTX *md=file?EVP_MD_CTX_new():NULL;
-    if(file && (!md || EVP_DigestInit_ex(md,EVP_sha256(),NULL)!=1)) {
-        EVP_MD_CTX_free(md);return IFS_FS_NO_MEMORY;
-    }
+    FsDigest state;
+    FsDigest *md=file?&state:NULL;
+    if(md)fs_digest_start(md);
     for(unsigned i=0;i<15u;++i) {
         unsigned depth=i<12u?0u:i-11u;
         uint64_t span=1u;
@@ -2090,7 +2083,6 @@ static int reloc_inode(RelocScan *s,const IfsExt2Inode *inode,RelocFile *file)
         rc=IFS_FS_CORRUPT;goto done;
     }
     if(file) {
-        unsigned length=0;
         file->inode=n;file->size=inode->size;
         uint64_t blocks=(inode->size+ALLOC_BS-1u)/ALLOC_BS;
         if(blocks>UINT32_MAX){rc=IFS_FS_UNSUPPORTED;goto done;}
@@ -2108,11 +2100,10 @@ static int reloc_inode(RelocScan *s,const IfsExt2Inode *inode,RelocFile *file)
             if(map!=IFS_EXT2_OK){rc=status(map);goto done;}
             if(!hole){reloc_mark(file->present,logical);++file->data_blocks;}
         }
-        if(EVP_DigestFinal_ex(md,file->digest,&length)!=1 || length!=32u)
-            rc=IFS_FS_IO_ERROR;
+        fs_digest_finish(md,file->digest);
     }
 done:
-    EVP_MD_CTX_free(md);return rc;
+    return rc;
 }
 static int reloc_dirent(void *opaque,ifs_ext2_u32 number,IfsExt2NodeType type,
                         const char *name,ifs_ext2_u8 bytes)
@@ -3866,7 +3857,7 @@ static const IfsFsModuleApiV2 common_v2 = {
 #if defined(IFS_EXT3_FIRMWARE_BUILD)
     .runtime_profiles = IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE,
 #else
-    .runtime_profiles = IFS_FS_PROFILE_HOSTED,
+    .runtime_profiles = (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE),
 #endif
     .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME) |

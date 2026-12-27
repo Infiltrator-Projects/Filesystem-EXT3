@@ -39,7 +39,7 @@ jobs:
           test "$(find "$work" -type f | wc -l)" -eq 2
           ! find "$work" -name '*.ko' | grep .
           test -s "$work/System/Filesystems/EXT3.so"
-          readelf -SW "$work/System/Filesystems/EXT3.so" | grep -F '.infiltrator_boot'
+          bash tests/check-single-driver.sh "$work/System/Filesystems/EXT3.so"
           sh tests/check_v2_exports.sh "$work/System/Filesystems/EXT3.so"
           sh tests/check_production_boundary.sh "$work/System/Filesystems/EXT3.so"
       - name: Prove native source RUN packages V2 only
