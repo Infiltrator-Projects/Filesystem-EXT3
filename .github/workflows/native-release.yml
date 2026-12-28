@@ -55,6 +55,25 @@ jobs:
           test "$(find "$RUNNER_TEMP/native-root" -type f | wc -l)" -eq 2
           ! find "$RUNNER_TEMP/native-root" -name '*.ko' | grep .
           sh tests/check_v2_exports.sh "$RUNNER_TEMP/native-root/System/Filesystems/EXT3.so"
+      - uses: actions/checkout@v4
+        with:
+          repository: Infiltrator-Projects/BOOT
+          ref: c6cb32a05b18610af43f84dd8d33e53874f2e360
+          path: .boot
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Infiltrator-Projects/Libraries
+          ref: 75a99474380a886ca7e8e29205d7e46ebd9f01d0
+          path: .exchange-common
+          persist-credentials: false
+      - name: Exchange EXT3 media with Linux and BOOT and reject damaged sparse groups
+        run: |
+          set -euo pipefail
+          sha256sum "$RUNNER_TEMP/portable-root/System/Filesystems/EXT3.so"
+          for build in portable-root native-root; do
+            bash tests/sparse-exchange.sh "$RUNNER_TEMP/$build/System/Filesystems/EXT3.so"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: ext3-v2-qualified-${{ github.sha }}

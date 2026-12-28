@@ -581,6 +581,7 @@ typedef struct { uint32_t number; uint8_t *before,*after; int dirty; } AllocPatc
 typedef struct {
     CommonVolume *v;
     AllocPatch patches[ALLOC_PATCHES];
+    uint8_t verified[16];
     unsigned count;
     uint32_t blocks,inodes,freed_blocks,freed_inodes,hint;
 } AllocTxn;
@@ -636,6 +637,38 @@ static int alloc_profile(CommonVolume *v)
     const int rc=alloc_geometry(v);
     if(rc!=IFS_FS_OK)return rc;
     return (v->host.capabilities&IFS_FS_HOST_READ_ONLY)?IFS_FS_ACCESS:IFS_FS_OK;
+}
+static int sparse_layout(const CommonVolume *v)
+{return (v->media.fs.feature_ro_compat&IFS_EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)!=0;}
+static int namespace_profile(CommonVolume *v)
+{
+    int rc=alloc_profile(v);
+    if(rc!=IFS_FS_UNSUPPORTED || !sparse_layout(v))return rc;
+    const IfsExt2Volume *f=&v->media.fs;
+    if(f->block_size!=ALLOC_BS || f->inode_size!=256u ||
+       f->first_data_block || f->blocks_per_group!=32768u ||
+       !f->group_count || f->group_count>128u || f->descriptor_size!=32u ||
+       f->inodes_per_group<16u || f->inodes_per_group>32768u ||
+       f->inodes_per_group%16u || f->total_inodes!=f->group_count*f->inodes_per_group ||
+       f->super.inode_table_blocks_per_group!=f->inodes_per_group/16u ||
+       !(f->feature_compat&4u) || (f->feature_compat&~0x3cu) || f->feature_incompat!=2u ||
+       f->feature_ro_compat!=3u || f->super.first_inode!=11u ||
+       f->state!=1u || v->host.logical_sector_bytes>ALLOC_BS)
+        return IFS_FS_UNSUPPORTED;
+    if((v->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(v->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
+       !(v->host.capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
+    return IFS_FS_OK;
+}
+static int sparse_copy_group(uint32_t group)
+{
+    if(group<=1u)return 1;
+    for(uint32_t divisor=3;divisor<=7;divisor+=2){
+        uint32_t n=group;
+        while(!(n%divisor))n/=divisor;
+        if(n==1)return 1;
+    }
+    return 0;
 }
 static void alloc_release(AllocTxn *t)
 {
@@ -722,22 +755,144 @@ static int journal_profile(const IfsFsHostRuntimeV2 *h,uint8_t sb[ALLOC_BS],
        jbe32(journal+28)>1u)return IFS_FS_CORRUPT;
     return IFS_FS_OK;
 }
+/* A clean mke2fs journal may contain indirect blocks between its data
+ * pages. Walk every pointer and claim each block once, but retain only
+ * the prefix used by this bounded JBD descriptor transaction. */
+typedef struct {
+    uint32_t pages[ALLOC_PATCHES+3u],group,bitmap,table,lower,upper,used;
+    uint8_t owned[ALLOC_BS];
+} JournalMap;
+
+static int journal_claim(JournalMap *map,uint32_t block,const uint8_t *bitmap)
+{
+    if(block<map->lower || block>=map->upper)return IFS_FS_CORRUPT;
+    const uint32_t bit=block%32768u;
+    const uint8_t mask=(uint8_t)(1u<<(bit%8u));
+    if(!(bitmap[bit/8u]&mask) || (map->owned[bit/8u]&mask))return IFS_FS_CORRUPT;
+    map->owned[bit/8u]|=mask;++map->used;
+    return IFS_FS_OK;
+}
+
+static int sparse_journal(const IfsFsHostRuntimeV2 *h,const uint8_t *sb,
+                          uint8_t *journal,JournalMap *map)
+{
+    const uint8_t *s=sb+1024u;
+    uint32_t total=alloc_u32(s+4),ipg=alloc_u32(s+40),features=alloc_u32(s+92);
+    if(!total || total>128u*32768u || (uint64_t)total*ALLOC_BS!=h->volume_bytes ||
+       alloc_u16(s+56)!=0xef53u || alloc_u16(s+58)!=1u ||
+       alloc_u32(s+20) || alloc_u32(s+24)!=2u || alloc_u32(s+28)!=2u ||
+       alloc_u32(s+32)!=32768u || alloc_u32(s+36)!=32768u ||
+       ipg<16u || ipg>32768u || ipg%16u ||
+       alloc_u32(s)!=ipg*((total+32767u)/32768u) ||
+       alloc_u32(s+76)!=1u || alloc_u32(s+84)!=11u || alloc_u16(s+88)!=256u ||
+       !(features&4u) || (features&~0x3cu) || alloc_u32(s+96)!=2u ||
+       alloc_u32(s+100)!=3u || alloc_u32(s+224)!=8u || alloc_u32(s+228) ||
+       alloc_u32(s+232) || s[253]!=1u || h->logical_sector_bytes>ALLOC_BS)
+        return IFS_FS_UNSUPPORTED;
+    uint32_t reserved=alloc_u16(s+206u);
+    if(reserved>1024u || (reserved && !(features&0x10u)))return IFS_FS_CORRUPT;
+    uint8_t table[ALLOC_BS],work[ALLOC_BS],bitmap[ALLOC_BS],indirect[ALLOC_BS];
+    int rc=jread(h,1u,table);if(rc)return rc;
+    map->table=4u+reserved;
+    if(alloc_u32(table)!=2u+reserved || alloc_u32(table+4)!=3u+reserved ||
+       alloc_u32(table+8)!=map->table || map->table+ipg/16u>total)
+        return IFS_FS_CORRUPT;
+    rc=jread(h,3u+reserved,work);if(rc)return rc;
+    if(!(work[0]&0x80u))return IFS_FS_CORRUPT;
+    rc=jread(h,map->table,work);if(rc)return rc;
+    uint8_t inode[256];memcpy(inode,work+7u*256u,sizeof(inode));
+    uint32_t size=alloc_u32(inode+4u),length=size/ALLOC_BS;
+    if(alloc_u16(inode)!=0100600u || alloc_u16(inode+26)!=1u ||
+       alloc_u32(inode+20) || alloc_u32(inode+32) || alloc_u32(inode+96) ||
+       alloc_u32(inode+104) || alloc_u32(inode+108) || size%ALLOC_BS ||
+       length<1024u || length>=32768u || alloc_u32(s+332u)!=size ||
+       alloc_u32(s+328u) || memcmp(s+268u,inode+40u,60u))return IFS_FS_UNSUPPORTED;
+    const uint32_t first=alloc_u32(inode+40u);
+    if(first>=total)return IFS_FS_CORRUPT;
+    map->group=first/32768u;
+    const uint32_t base=map->group*32768u;
+    const uint8_t *d=table+map->group*32u;
+    map->bitmap=base+(sparse_copy_group(map->group)?2u+reserved:0u);
+    map->lower=map->bitmap+2u+ipg/16u;
+    map->upper=total-base<32768u?total:base+32768u;
+    if(map->lower>=map->upper || alloc_u32(d)!=map->bitmap ||
+       alloc_u32(d+4)!=map->bitmap+1u || alloc_u32(d+8)!=map->bitmap+2u)
+        return IFS_FS_CORRUPT;
+    rc=jread(h,map->bitmap,bitmap);if(rc)return rc;
+    uint32_t logical=0;
+    for(;logical<12u;++logical){
+        uint32_t n=alloc_u32(inode+40u+logical*4u);
+        rc=journal_claim(map,n,bitmap);if(rc)return rc;
+        map->pages[logical]=n;
+    }
+    if(length>1036u){
+        uint32_t root=alloc_u32(inode+92u);
+        rc=journal_claim(map,root,bitmap);if(rc)return rc;
+        rc=jread(h,root,indirect);if(rc)return rc;
+    }else if(alloc_u32(inode+92u))return IFS_FS_CORRUPT;
+    uint32_t index=0;
+    while(logical<length){
+        uint32_t node;
+        if(!index)node=alloc_u32(inode+88u);
+        else node=alloc_u32(indirect+4u*(index-1u));
+        ++index;
+        rc=journal_claim(map,node,bitmap);if(rc)return rc;
+        rc=jread(h,node,work);if(rc)return rc;
+        for(uint32_t i=0;i<1024u;++i){
+            uint32_t n=alloc_u32(work+4u*i);
+            if(logical==length){if(n)return IFS_FS_CORRUPT;continue;}
+            rc=journal_claim(map,n,bitmap);if(rc)return rc;
+            if(logical<ALLOC_PATCHES+3u)map->pages[logical]=n;
+            ++logical;
+        }
+    }
+    if(length>1036u)
+        for(uint32_t i=index-1u;i<1024u;++i)
+            if(alloc_u32(indirect+4u*i))return IFS_FS_CORRUPT;
+    if(alloc_u32(inode+28u)!=map->used*8u)return IFS_FS_CORRUPT;
+    rc=jread(h,map->pages[0],journal);if(rc)return rc;
+    if(jbe32(journal)!=JBD_MAGIC || jbe32(journal+4u)!=4u ||
+       jbe32(journal+12u)!=ALLOC_BS || jbe32(journal+16u)!=length ||
+       jbe32(journal+20u)!=1u || !jbe32(journal+24u) || jbe32(journal+28u) ||
+       jbe32(journal+32u) || jbe32(journal+36u) || (jbe32(journal+40u)&~1u) ||
+       jbe32(journal+44u) || memcmp(journal+48u,s+104u,16u) ||
+       jbe32(journal+64u)!=1u)return IFS_FS_UNSUPPORTED;
+    return IFS_FS_OK;
+}
+static int journal_preserved(const JournalMap *map,const AllocPatch *p)
+{
+    if(p->number/32768u==map->group){
+        uint32_t bit=p->number%32768u;
+        if(map->owned[bit/8u]&(1u<<(bit%8u)))return 0;
+    }
+    if(p->number==map->bitmap)
+        for(uint32_t i=0;i<ALLOC_BS;++i)
+            if((map->owned[i]&p->after[i])!=map->owned[i])return 0;
+    if(p->number==map->table && memcmp(p->before+7u*256u,p->after+7u*256u,256u))
+        return 0;
+    if(p->number==map->table-1u && !(p->after[0]&0x80u))return 0;
+    return 1;
+}
+
 static int journal_target(uint32_t n,uint32_t total)
 {return n<total && (n<69u || n>=JBD_RESERVED_END);}
-static int journal_finish(const IfsFsHostRuntimeV2 *h,uint8_t journal[ALLOC_BS],
-                          uint32_t sequence)
+static int journal_finish_at(const IfsFsHostRuntimeV2 *h,uint8_t journal[ALLOC_BS],
+                             uint32_t sequence,uint32_t first)
 {
     /* Checkpointed data is durable before the journal becomes empty.
      * The filesystem RECOVER bit is cleared only after the empty log
      * itself has reached stable media. */
     jput(journal+28,0u);
     jput(journal+24,sequence==UINT32_MAX?1u:sequence+1u);
-    int rc=jwrite(h,JBD_START,journal);if(rc!=IFS_FS_OK)return rc;
+    int rc=jwrite(h,first,journal);if(rc!=IFS_FS_OK)return rc;
     rc=jflush(h);if(rc!=IFS_FS_OK)return rc;
     uint8_t sb[ALLOC_BS];rc=jread(h,0,sb);if(rc!=IFS_FS_OK)return rc;
     alloc_p32(sb+1024u+96u,alloc_u32(sb+1024u+96u)&~4u);
     rc=jwrite(h,0,sb);return rc==IFS_FS_OK?jflush(h):rc;
 }
+static int journal_finish(const IfsFsHostRuntimeV2 *h,uint8_t journal[ALLOC_BS],
+                          uint32_t sequence)
+{return journal_finish_at(h,journal,sequence,JBD_START);}
 /* Probe a dirty native profile without mutating it. The full journal
  * descriptor, commit and replay checks still run only under the exclusive
  * writable mount; this is identification, not a clean-volume assertion. */
@@ -758,6 +913,13 @@ static int native_journal_recover(const IfsFsHostRuntimeV2 *h,uint64_t *repaired
     uint8_t sb[ALLOC_BS],journal[ALLOC_BS],descriptor[ALLOC_BS],commit[ALLOC_BS];
     uint32_t total=0;
     int rc=journal_profile(h,sb,journal,&total);
+    if(rc==IFS_FS_UNSUPPORTED && h->volume_bytes>=4096u*ALLOC_BS){
+        /* Transaction replay on other layouts belongs to their native
+         * recovery engine. Only accept a fully checkpointed journal. */
+        JournalMap map={0};
+        rc=jread(h,0u,sb);if(rc)return rc;
+        return sparse_journal(h,sb,journal,&map);
+    }
     if(rc!=IFS_FS_OK)return rc;
     const int dirty=(alloc_u32(sb+1024u+96u)&4u)!=0;
     const uint32_t start=jbe32(journal+28),sequence=jbe32(journal+24);
@@ -832,7 +994,17 @@ static int alloc_commit(AllocTxn *t)
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
     uint8_t sb[ALLOC_BS],journal[ALLOC_BS],descriptor[ALLOC_BS]={0},data[ALLOC_BS];
     uint32_t total=0;
-    int rc=journal_profile(h,sb,journal,&total);
+    JournalMap map={0};
+    const int sparse=sparse_layout(v);
+    int rc;
+    if(sparse){
+        rc=jread(h,0u,sb);if(rc)return rc;
+        total=alloc_u32(sb+1024u+4u);
+        rc=sparse_journal(h,sb,journal,&map);
+    }else{
+        rc=journal_profile(h,sb,journal,&total);
+        for(uint32_t k=0;k<ALLOC_PATCHES+3u;++k)map.pages[k]=JBD_START+k;
+    }
     if(rc!=IFS_FS_OK)return rc;
     if(jbe32(journal+28) || (alloc_u32(sb+1024u+96u)&4u) ||
        t->blocks>v->media.fs.free_blocks ||
@@ -848,7 +1020,8 @@ static int alloc_commit(AllocTxn *t)
     AllocPatch *selected[ALLOC_PATCHES];
     for(unsigned i=0;i<t->count;++i) {
         AllocPatch *p=&t->patches[i];if(!p->dirty)continue;
-        if(!journal_target(p->number,total))return IFS_FS_CORRUPT;
+        if(p->number>=total || (sparse?!journal_preserved(&map,p):
+           !journal_target(p->number,total)))return IFS_FS_CORRUPT;
         selected[count++]=p;
     }
     for(uint32_t i=0;i<count;++i) {
@@ -863,26 +1036,26 @@ static int alloc_commit(AllocTxn *t)
     alloc_p32(sb+1024u+96u,6u);
     rc=jwrite(h,0u,sb);if(rc!=IFS_FS_OK)goto fail;
     rc=jflush(h);if(rc!=IFS_FS_OK)goto fail;
-    rc=jwrite(h,JBD_START+1u,descriptor);if(rc!=IFS_FS_OK)goto fail;
+    rc=jwrite(h,map.pages[1],descriptor);if(rc!=IFS_FS_OK)goto fail;
     for(uint32_t i=0;i<count;++i) {
         memcpy(data,selected[i]->after,ALLOC_BS);
         if(jbe32(data)==JBD_MAGIC)jput(data,0u);
-        rc=jwrite(h,JBD_START+2u+i,data);if(rc!=IFS_FS_OK)goto fail;
+        rc=jwrite(h,map.pages[2u+i],data);if(rc!=IFS_FS_OK)goto fail;
     }
     rc=jflush(h);if(rc!=IFS_FS_OK)goto fail;
     jput(journal+28,1u);
-    rc=jwrite(h,JBD_START,journal);if(rc!=IFS_FS_OK)goto fail;
+    rc=jwrite(h,map.pages[0],journal);if(rc!=IFS_FS_OK)goto fail;
     rc=jflush(h);if(rc!=IFS_FS_OK)goto fail;
     memset(data,0,ALLOC_BS);
     jput(data,JBD_MAGIC);jput(data+4,2u);jput(data+8,sequence);
-    rc=jwrite(h,JBD_START+2u+count,data);if(rc!=IFS_FS_OK)goto fail;
+    rc=jwrite(h,map.pages[2u+count],data);if(rc!=IFS_FS_OK)goto fail;
     rc=jflush(h);if(rc!=IFS_FS_OK)goto fail;
     for(uint32_t i=0;i<count;++i) {
         rc=jwrite(h,selected[i]->number,selected[i]->after);
         if(rc!=IFS_FS_OK)goto fail;
     }
     rc=jflush(h);if(rc!=IFS_FS_OK)goto fail;
-    rc=journal_finish(h,journal,sequence);if(rc!=IFS_FS_OK)goto fail;
+    rc=journal_finish_at(h,journal,sequence,map.pages[0]);if(rc!=IFS_FS_OK)goto fail;
     v->media.fs.free_blocks=v->media.fs.free_blocks-t->blocks+t->freed_blocks;
     v->media.fs.super.free_blocks_count=
         v->media.fs.super.free_blocks_count-t->blocks+t->freed_blocks;
@@ -892,6 +1065,48 @@ static int alloc_commit(AllocTxn *t)
 fail:
     v->mutation_fault=1;return rc;
 }
+static uint32_t group_prefix(const IfsExt2Volume *f,const uint8_t *d,uint32_t group)
+{return alloc_u32(d+8u)-group*32768u+f->super.inode_table_blocks_per_group;}
+
+/* Check both bitmaps including the reserved GDT, padding bits, inode
+ * table and group counters before touching an mke2fs allocation group. */
+static int sparse_group(AllocTxn *t,uint32_t group,const uint8_t *d,uint32_t span)
+{
+    const IfsExt2Volume *f=&t->v->media.fs;
+    const uint8_t mask=(uint8_t)(1u<<(group%8u));
+    if(t->verified[group/8u]&mask)return IFS_FS_OK;
+    AllocPatch *sb;
+    int rc=alloc_patch(t,0u,&sb);if(rc)return rc;
+    const uint8_t *super=sb->before+1024u;
+    const uint32_t reserved=alloc_u16(super+206u);
+    if(alloc_u16(super+56u)!=0xef53u || alloc_u16(super+58u)!=1u ||
+       alloc_u32(super+12u)!=f->free_blocks ||
+       alloc_u32(super+16u)!=f->super.free_inodes_count ||
+       (reserved && !(f->feature_compat&0x10u)) || reserved>1024u)
+        return IFS_FS_CORRUPT;
+    const uint32_t head=sparse_copy_group(group)?2u+reserved:0u;
+    const uint32_t bitmap=group*32768u+head;
+    const uint32_t prefix=head+2u+f->super.inode_table_blocks_per_group;
+    if(span<=prefix || alloc_u32(d)!=bitmap || alloc_u32(d+4)!=bitmap+1u ||
+       alloc_u32(d+8)!=bitmap+2u || alloc_u16(d+16u)>f->inodes_per_group ||
+       (alloc_u16(d+18u)&~4u))return IFS_FS_CORRUPT;
+    for(unsigned inode=0;inode<2;++inode){
+        AllocPatch *map;
+        rc=alloc_patch(t,bitmap+inode,&map);if(rc)return rc;
+        uint32_t free_count=0;
+        uint32_t lo=inode?(group?0u:10u):prefix;
+        uint32_t hi=inode?f->inodes_per_group:span;
+        for(uint32_t k=0;k<32768u;++k){
+            if(map->before[k/8u]&(1u<<(k%8u)))continue;
+            if(k<lo || k>=hi)return IFS_FS_CORRUPT;
+            ++free_count;
+        }
+        if(free_count!=alloc_u16(d+12u+inode*2u))return IFS_FS_CORRUPT;
+    }
+    t->verified[group/8u]|=mask;
+    return IFS_FS_OK;
+}
+
 /* Validate primary descriptors against the exact native formatter
  * layout, and require reserved metadata bits to remain allocated. */
 static int alloc_group(AllocTxn *t,uint32_t group,AllocPatch **gdt,
@@ -904,6 +1119,7 @@ static int alloc_group(AllocTxn *t,uint32_t group,AllocPatch **gdt,
     const uint32_t base=group*32768u;
     uint64_t left=f->total_blocks-base;
     *span=left>32768u?32768u:(uint32_t)left;
+    if(sparse_layout(t->v))return sparse_group(t,group,*d,*span);
     if(*span<=68u || alloc_u32(*d)!=base+2u ||
        alloc_u32(*d+4)!=base+3u || alloc_u32(*d+8)!=base+4u ||
        alloc_u16(*d+12)>*span-68u || alloc_u16(*d+14)>1024u)
@@ -923,7 +1139,9 @@ static int alloc_new(AllocTxn *t,int inode,uint32_t *number)
         if(!count)continue;
         rc=alloc_patch(t,alloc_u32(d+(inode?4u:0u)),&map);
         if(rc!=IFS_FS_OK)return rc;
-        uint32_t lo=inode?(g?0u:10u):(g?68u:JBD_RESERVED_END),hi=inode?1024u:span;
+        uint32_t lo=inode?(g?0u:10u):group_prefix(f,d,g);
+        if(!inode && !g && !sparse_layout(t->v))lo=JBD_RESERVED_END;
+        uint32_t hi=inode?f->inodes_per_group:span;
         for(uint32_t k=0;k<lo;++k)
             if(!(map->after[k/8u]&(1u<<(k%8u))))return IFS_FS_CORRUPT;
         uint32_t first=!inode && g==start && t->hint%32768u>=lo &&
@@ -938,7 +1156,7 @@ static int alloc_new(AllocTxn *t,int inode,uint32_t *number)
             map->after[k/8u]|=mask;map->dirty=1;
             alloc_p16(d+(inode?14u:12u),count-1u);gd->dirty=1;
             alloc_p32(total,alloc_u32(total)-1u);sb->dirty=1;
-            if(inode){*number=g*1024u+k+1u;++t->inodes;}
+            if(inode){*number=g*f->inodes_per_group+k+1u;++t->inodes;}
             else {
                 *number=g*32768u+k;t->hint=*number+1u;++t->blocks;
                 AllocPatch *p;rc=alloc_patch(t,*number,&p);
@@ -954,9 +1172,16 @@ static int alloc_new(AllocTxn *t,int inode,uint32_t *number)
 static int alloc_inode(AllocTxn *t,uint32_t n,AllocPatch **p,uint8_t **raw)
 {
     if(!n || n>t->v->media.fs.total_inodes)return IFS_FS_CORRUPT;
-    const uint32_t g=(n-1u)/1024u,k=(n-1u)%1024u;
+    const uint32_t ipg=t->v->media.fs.inodes_per_group;
+    const uint32_t g=(n-1u)/ipg,k=(n-1u)%ipg;
     AllocPatch *gd;uint8_t *d;uint32_t span;
     int rc=alloc_group(t,g,&gd,&d,&span);if(rc!=IFS_FS_OK)return rc;
+    if(sparse_layout(t->v)){
+        if(n<11u && n!=2u)return IFS_FS_CORRUPT;
+        AllocPatch *allocated;
+        rc=alloc_patch(t,alloc_u32(d+4u),&allocated);if(rc)return rc;
+        if(!(allocated->after[k/8u]&(1u<<(k%8u))))return IFS_FS_CORRUPT;
+    }
     rc=alloc_patch(t,alloc_u32(d+8)+k/16u,p);
     if(rc==IFS_FS_OK)*raw=(*p)->after+(k%16u)*256u;
     return rc;
@@ -964,24 +1189,26 @@ static int alloc_inode(AllocTxn *t,uint32_t n,AllocPatch **p,uint8_t **raw)
 static int alloc_checked(AllocTxn *t,uint32_t n,AllocPatch **out)
 {
     const IfsExt2Volume *f=&t->v->media.fs;
-    if(n>=f->total_blocks || n%32768u<68u ||
-       (n>=69u && n<JBD_RESERVED_END))return IFS_FS_CORRUPT;
+    if(n>=f->total_blocks || (!sparse_layout(t->v) && n>=69u && n<JBD_RESERVED_END))
+        return IFS_FS_CORRUPT;
     AllocPatch *gd,*map;uint8_t *d;uint32_t span;
     int rc=alloc_group(t,n/32768u,&gd,&d,&span);if(rc!=IFS_FS_OK)return rc;
     rc=alloc_patch(t,alloc_u32(d),&map);if(rc!=IFS_FS_OK)return rc;
     uint32_t k=n%32768u;
+    if(k<group_prefix(f,d,n/32768u))return IFS_FS_CORRUPT;
     if(!(map->after[k/8u]&(1u<<(k%8u))))return IFS_FS_CORRUPT;
     return alloc_patch(t,n,out);
 }
 static int alloc_free_block(AllocTxn *t,uint32_t n)
 {
     const IfsExt2Volume *f=&t->v->media.fs;
-    if(n>=f->total_blocks || n%32768u<68u ||
-       (n>=69u && n<JBD_RESERVED_END))return IFS_FS_CORRUPT;
+    if(n>=f->total_blocks || (!sparse_layout(t->v) && n>=69u && n<JBD_RESERVED_END))
+        return IFS_FS_CORRUPT;
     AllocPatch *gd,*map,*sb;uint8_t *d;uint32_t span;
     int rc=alloc_group(t,n/32768u,&gd,&d,&span);if(rc!=IFS_FS_OK)return rc;
-    uint32_t k=n%32768u,unavailable=n/32768u?68u:JBD_RESERVED_END;
-    if(k>=span)return IFS_FS_CORRUPT;
+    uint32_t k=n%32768u,unavailable=group_prefix(f,d,n/32768u);
+    if(k<unavailable || k>=span)return IFS_FS_CORRUPT;
+    if(!sparse_layout(t->v) && n<32768u)unavailable=JBD_RESERVED_END;
     rc=alloc_patch(t,alloc_u32(d),&map);if(rc!=IFS_FS_OK)return rc;
     uint8_t mask=(uint8_t)(1u<<(k%8u));
     if(!(map->after[k/8u]&mask) || alloc_u16(d+12u)>=span-unavailable)
@@ -997,12 +1224,13 @@ static int alloc_free_block(AllocTxn *t,uint32_t n)
 static int alloc_free_inode(AllocTxn *t,uint32_t n,int directory)
 {
     if(n<11u || n>t->v->media.fs.total_inodes)return IFS_FS_CORRUPT;
-    uint32_t g=(n-1u)/1024u,k=(n-1u)%1024u;
+    uint32_t ipg=t->v->media.fs.inodes_per_group;
+    uint32_t g=(n-1u)/ipg,k=(n-1u)%ipg;
     AllocPatch *gd,*map,*sb;uint8_t *d;uint32_t span;
     int rc=alloc_group(t,g,&gd,&d,&span);if(rc!=IFS_FS_OK)return rc;
     rc=alloc_patch(t,alloc_u32(d+4u),&map);if(rc!=IFS_FS_OK)return rc;
     uint8_t mask=(uint8_t)(1u<<(k%8u));
-    if(!(map->after[k/8u]&mask) || alloc_u16(d+14u)>=1024u)
+    if(!(map->after[k/8u]&mask) || alloc_u16(d+14u)>=ipg)
         return IFS_FS_CORRUPT;
     uint32_t dirs=alloc_u16(d+16u);if(directory && !dirs)return IFS_FS_CORRUPT;
     rc=alloc_patch(t,0u,&sb);if(rc!=IFS_FS_OK)return rc;
@@ -1154,7 +1382,7 @@ static int alloc_shrink_inode(CommonVolume *v,uint32_t number,uint64_t minimum)
 static int alloc_create(void *volume,const char *path,uint32_t type)
 {
     CommonVolume *v=session_lookup(volume);
-    int rc=alloc_profile(v);if(rc!=IFS_FS_OK)return rc;
+    int rc=namespace_profile(v);if(rc!=IFS_FS_OK)return rc;
     if(type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
     if(!path || path[0]!='/' || !path[1])return IFS_FS_INVALID;
     const char *leaf=strrchr(path,'/')+1;
@@ -1200,10 +1428,10 @@ static int alloc_create(void *volume,const char *path,uint32_t type)
         const uint32_t links=alloc_u16(rr+26);
         if(links<2u || links==UINT16_MAX){rc=IFS_FS_NO_SPACE;goto release;}
         AllocPatch *gd,*data;uint8_t *desc;uint32_t span;
-        rc=alloc_group(&t,(ino-1u)/1024u,&gd,&desc,&span);
+        rc=alloc_group(&t,(ino-1u)/v->media.fs.inodes_per_group,&gd,&desc,&span);
         if(rc!=IFS_FS_OK)goto release;
         const uint32_t directories=alloc_u16(desc+16u);
-        if(directories>=1024u){rc=IFS_FS_CORRUPT;goto release;}
+        if(directories>=v->media.fs.inodes_per_group){rc=IFS_FS_CORRUPT;goto release;}
         alloc_p16(desc+16u,directories+1u);gd->dirty=1;
         alloc_p16(rr+26,links+1u);rp->dirty=1;
         rc=alloc_data(&t,fp,fr,0u,&data);if(rc!=IFS_FS_OK)goto release;
@@ -1324,7 +1552,7 @@ static int remove_parent_entry(AllocTxn *t,AllocPatch *ip,uint8_t *raw,
 }
 static int alloc_remove(void *volume,const char *path)
 {
-    CommonVolume *v=session_lookup(volume);int rc=alloc_profile(v);
+    CommonVolume *v=session_lookup(volume);int rc=namespace_profile(v);
     if(rc!=IFS_FS_OK)return rc;
     if(v->reloc_plan || v->open_handles)return IFS_FS_BUSY;
     void *work=scratch(v);if(!work)return IFS_FS_NO_MEMORY;
@@ -1414,7 +1642,7 @@ static int guarded_alloc_remove(void *volume,const char *path)
 static int alloc_write_inode(CommonVolume *v,const IfsExt2Inode *inode,
                              uint64_t pos,const void *data,uint32_t length)
 {
-    int rc=alloc_profile(v);if(rc!=IFS_FS_OK)return rc;
+    int rc=namespace_profile(v);if(rc!=IFS_FS_OK)return rc;
     if(v->reloc_plan)return IFS_FS_BUSY;
     if(!length)return IFS_FS_OK;
     if(!data)return IFS_FS_INVALID;
@@ -1460,7 +1688,7 @@ static int alloc_write_inode(CommonVolume *v,const IfsExt2Inode *inode,
 static int alloc_resize_inode(CommonVolume *v,const IfsExt2Inode *inode,
                               uint64_t bytes)
 {
-    int rc=alloc_profile(v);if(rc!=IFS_FS_OK)return rc;
+    int rc=namespace_profile(v);if(rc!=IFS_FS_OK)return rc;
     if(v->reloc_plan)return IFS_FS_BUSY;
     if(!inode || ifs_ext2_inode_type(inode)!=IFS_EXT2_NODE_REGULAR || inode->flags ||
        (bytes && (bytes-1u)/ALLOC_BS>UINT32_MAX))return IFS_FS_UNSUPPORTED;
@@ -1485,7 +1713,7 @@ static int alloc_resize_inode(CommonVolume *v,const IfsExt2Inode *inode,
 }
 static int alloc_truncate(void *volume,const char *path,uint64_t bytes)
 {
-    CommonVolume *v=session_lookup(volume);int rc=alloc_profile(v);
+    CommonVolume *v=session_lookup(volume);int rc=namespace_profile(v);
     if(rc!=IFS_FS_OK)return rc;
     void *work=scratch(v);if(!work)return IFS_FS_NO_MEMORY;
     IfsExt2Inode inode;rc=resolve(v,path,&inode,NULL,NULL,work);
@@ -1559,7 +1787,7 @@ static int rename_dotdot(AllocTxn *t,AllocPatch *ip,uint8_t *raw,
 }
 static int alloc_rename(void *volume,const char *old_path,const char *new_path)
 {
-    CommonVolume *v=session_lookup(volume);int rc=alloc_profile(v);
+    CommonVolume *v=session_lookup(volume);int rc=namespace_profile(v);
     if(rc!=IFS_FS_OK)return rc;
     if(v->reloc_plan)return IFS_FS_BUSY;
     if(!old_path || !new_path)return IFS_FS_INVALID;

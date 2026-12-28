@@ -23,6 +23,8 @@ Ext block groups, bitmaps, inode tables and indirect block mappings remain forma
 
 ## 3. Common V2 implementation and capabilities
 
+For a clean Linux sparse-super EXT3 volume, the namespace writer validates the 4 KiB group layout, 256-byte inodes, the reserved descriptor area and internal journal inode 8. It checks the journal backup, allocation bits and all direct, single-indirect and double-indirect mappings. The journal must fit in one block group and use unchecksummed JBD records with no pending transaction. Indexed directory updates, foreign journal replay and relocation on this layout remain unsupported. Existing provider-formatted volumes retain their own recovery path.
+
 The hosted Common V2 descriptor exposes probe, mount/unmount, stat, directory listing, read, write and create; volume query, sync, label read and native format; mode retrieval; allocation mapping; and extent mapping plus relocation plan, execute, verify and recovery. The freestanding read-only build excludes hosted mutation and relocation. These are declared operations, not a claim of complete EXT3 mutation or recovery across all media; the native engine's per-operation feature and integrity restrictions apply. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
