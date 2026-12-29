@@ -3,7 +3,7 @@
  * No legacy provider descriptor, alternate parser or POSIX device handles.
  */
 #include <infiltratr/filesystem_module_v2.h>
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 /* Genuine signed-position independent Common V2 source identity. */
 __attribute__((used, retain, section(".ifsmeta")))
 static const char ifs_ext3_v2_identity[] = "IFS-MODULE:ext3:common2";
