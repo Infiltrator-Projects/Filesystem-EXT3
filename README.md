@@ -1,5 +1,26 @@
 # Filesystem-EXT3
 
+## Offline engineering handbook
+
+The [EXT3 handbook](docs/EXT3.pdf) explores **Inodes with a transaction journal**. Its 45 pages include a worked image, annotated source, field tables, I/O traces, recovery exercises and a linked index.
+
+The lab pins the provider source at [f34e0e2a9364](https://github.com/Infiltrator-Projects/Filesystem-EXT3/tree/f34e0e2a9364bce7c824e0da8eaabdf3b5a5acd1). It exercises the stated geometry. The project’s qualification limits still apply.
+
+Save the original PDF and extract the attached `workshop.zip`. With the Linux development tools listed in the lab, run these commands from the checkout root using a fresh study directory.
+
+```sh
+mkdir study
+pdfdetach -save 1 -o study/workshop.zip docs/EXT3.pdf
+cd study
+unzip -q workshop.zip
+sh run.sh
+python3 construct.py empty
+python3 construct.py example
+cmp example.img specimen.img
+```
+
+The Python constructors use the recorded sector placements for this example. The separate compiled exercise calculates the layout through the formatter. Both work on new regular files without network access. See `START.txt` and `ORIGIN` in the attachment for prerequisites and source revisions.
+
 ## Mandatory original operating-system compatibility
 
 **Modern implementation; original filesystem behaviour; complete native compatibility.** This is a binding engineering requirement for this provider, not a claim that qualification is already complete.
@@ -44,7 +65,7 @@ The target installation is `/System/Filesystems/EXT3.so` and `/System/Resources/
 - [Provider implementation](module/ext3_common.c)
 - [Native design](native/filesystems/ext3/DESIGN.md)
 - [Migration and source history](MIGRATION_STATUS.md)
-- [Original-format reference source](docs/EXT3.pdfstreams) and [PDF](docs/EXT3.pdf)
+- [Earlier compact edition drawing source](docs/EXT3.pdfstreams) and [PDF](docs/EXT3.pdf)
 - [Project philosophy](docs/PHILOSOPHY.md)
 - [Common ABI](https://github.com/Infiltrator-Projects/Libraries)
 
