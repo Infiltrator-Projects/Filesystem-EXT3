@@ -136,9 +136,9 @@ endif()
  # EXT2/EXT3 are built solely for cross-format regression.
  # The EXT4 package must not overwrite separately owned EXT2/EXT3 modules.
  if(kind STREQUAL "ext3")
-  install(TARGETS ext-${kind}-driver LIBRARY DESTINATION /System/Filesystems)
+  install(FILES "$<TARGET_FILE:ext-${kind}-driver>" DESTINATION /System/Libraries/Filesystems RENAME "ext3.so")
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/EXT3.pdf"
-          DESTINATION /System/Resources/Documentation RENAME Filesystem-EXT3.pdf)
+          DESTINATION /System/Resources/Manuals/Filesystems RENAME "ext3.pdf")
  endif()
 endforeach()
 

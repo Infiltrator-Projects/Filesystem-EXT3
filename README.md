@@ -54,7 +54,7 @@ Core tests and hosted media tests do not prove journal replay, power-failure rec
 
 ## 5. Build, installation and release
 
-The target installation is `/System/Filesystems/EXT3.so` and `/System/Resources/Documentation/Filesystem-EXT3.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
+The target installation is `/System/Libraries/Filesystems/ext3.so` and `/System/Resources/Manuals/Filesystems/ext3.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
 
 ## 6. Qualification and limitations
 

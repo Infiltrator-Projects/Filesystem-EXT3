@@ -38,10 +38,10 @@ jobs:
           dpkg-deb -x dist/*.deb "$work"
           test "$(find "$work" -type f | wc -l)" -eq 2
           ! find "$work" -name '*.ko' | grep .
-          test -s "$work/System/Filesystems/EXT3.so"
-          bash tests/check-single-driver.sh "$work/System/Filesystems/EXT3.so"
-          sh tests/check_v2_exports.sh "$work/System/Filesystems/EXT3.so"
-          sh tests/check_production_boundary.sh "$work/System/Filesystems/EXT3.so"
+          test -s "$work/System/Libraries/Filesystems/ext3.so"
+          bash tests/check-single-driver.sh "$work/System/Libraries/Filesystems/ext3.so"
+          sh tests/check_v2_exports.sh "$work/System/Libraries/Filesystems/ext3.so"
+          sh tests/check_production_boundary.sh "$work/System/Libraries/Filesystems/ext3.so"
       - name: Prove native source RUN packages V2 only
         run: |
           set -euo pipefail
@@ -54,7 +54,7 @@ jobs:
           dpkg-deb -x "$package" "$RUNNER_TEMP/native-root"
           test "$(find "$RUNNER_TEMP/native-root" -type f | wc -l)" -eq 2
           ! find "$RUNNER_TEMP/native-root" -name '*.ko' | grep .
-          sh tests/check_v2_exports.sh "$RUNNER_TEMP/native-root/System/Filesystems/EXT3.so"
+          sh tests/check_v2_exports.sh "$RUNNER_TEMP/native-root/System/Libraries/Filesystems/ext3.so"
       - uses: actions/checkout@v4
         with:
           repository: Infiltrator-Projects/BOOT
@@ -70,9 +70,9 @@ jobs:
       - name: Exchange EXT3 media with Linux and BOOT and reject damaged sparse groups
         run: |
           set -euo pipefail
-          sha256sum "$RUNNER_TEMP/portable-root/System/Filesystems/EXT3.so"
+          sha256sum "$RUNNER_TEMP/portable-root/System/Libraries/Filesystems/ext3.so"
           for build in portable-root native-root; do
-            bash tests/sparse-exchange.sh "$RUNNER_TEMP/$build/System/Filesystems/EXT3.so"
+            bash tests/sparse-exchange.sh "$RUNNER_TEMP/$build/System/Libraries/Filesystems/ext3.so"
           done
       - uses: actions/upload-artifact@v4
         with:

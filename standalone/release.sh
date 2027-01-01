@@ -51,11 +51,11 @@ build_deb() {
   local profile=$1 destination=$2
   local stage="$work/package-root"
   rm -rf "$stage"
-  mkdir -p "$stage/System/Filesystems" "$stage/System/Resources/Documentation" "$stage/DEBIAN"
-  local so="$stage/System/Filesystems/$module"
+  mkdir -p "$stage/System/Libraries/Filesystems" "$stage/System/Resources/Manuals/Filesystems" "$stage/DEBIAN"
+  local so="$stage/System/Libraries/Filesystems/ext3.so"
   bash standalone/build.sh --profile "$profile" --output "$so"
   require_standalone_driver "$so" || return 1
-  local pdf="$stage/System/Resources/Documentation/$repository.pdf"
+  local pdf="$stage/System/Resources/Manuals/Filesystems/ext3.pdf"
   install -m 0644 "docs/EXT3.pdf" "$pdf"
   cmp "docs/EXT3.pdf" "$pdf"
   test "$(head -c 5 "$pdf")" = '%PDF-'
@@ -81,7 +81,7 @@ build_deb() {
   } > "$stage/DEBIAN/control"
   {
     printf 'Description: Independent EXT3 filesystem shared object for InfiltratorOS\n'
-    printf ' Installs EXT3.so and its illustrated PDF.\n'
+    printf ' Installs ext3.so and its illustrated PDF.\n'
   } >> "$stage/DEBIAN/control"
   mkdir -p "$(dirname "$destination")"
   dpkg-deb --root-owner-group --build "$stage" "$destination"
@@ -141,8 +141,8 @@ install_native() {
     echo "Refusing downgrade from $previous" >&2; return 1
   fi
   if ((EUID == 0)); then dpkg -i "$target"; else sudo dpkg -i "$target"; fi
-  local installed="/System/Filesystems/$module"
-  local pdf="/System/Resources/Documentation/$repository.pdf"
+  local installed="/System/Libraries/Filesystems/ext3.so"
+  local pdf="/System/Resources/Manuals/Filesystems/ext3.pdf"
   test -f "$installed" && test -f "$pdf"
   test "$(sha256sum "$installed" | cut -d' ' -f1)" = "$(dpkg-query -W -f='${X-Infiltrator-Resource-SHA256}' "$package")"
   test "$(sha256sum "$pdf" | cut -d' ' -f1)" = "$(dpkg-query -W -f='${X-Infiltrator-PDF-SHA256}' "$package")"
