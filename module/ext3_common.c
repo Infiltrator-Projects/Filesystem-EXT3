@@ -3432,30 +3432,50 @@ static const IfsFsVolumeOpsV2 volume_group = {
 };
 /* V2 CORE directly owns the implemented production read/write and namespace
  * operations; firmware retains its deliberately read-only contract. */
-static const IfsFsCoreOpsV2 core_group = {
-    .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2),
-        IFS_FS_GROUP_CORE, 0u,
-        IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT |
-        IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
+#include "filesystem_identity_v2.h"
+
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    uint8_t b[104];
+    int rc = ifs_id_read(h, 1024u, b, sizeof b);
+    if (rc) return rc;
+    if (ifs_id_le16(b+56) != 0xef53u) return IFS_FS_NOT_FOUND;
+    const uint32_t compat = ifs_id_le32(b+92);
+    const uint32_t incompat = ifs_id_le32(b+96), ro = ifs_id_le32(b+100);
+    /* Extents, 64-bit descriptors, flex groups, checksum seed and the
+     * other ext4-only features distinguish the shared ext superblock.
+     * NEEDS_RECOVERY is a state bit, never a format discriminator. */
+    const int modern = (incompat & 0x3f7c0u) || (ro & 0x1b778u) || (compat & 0x1e00u);
+    return (compat & 4u) && !modern ? IFS_FS_OK : IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core_group = {
+    {
+        .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsIdentityCoreV2),
+            IFS_FS_GROUP_CORE, 0u,
+            IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT |
+            IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
 #if defined(IFS_EXT3_READ_ONLY_BUILD)
-        IFS_FS_CORE_READ},
+            IFS_FS_CORE_READ},
 #else
-        IFS_FS_CORE_READ | IFS_FS_CORE_WRITE | IFS_FS_CORE_CREATE |
-        IFS_FS_CORE_REMOVE | IFS_FS_CORE_RENAME | IFS_FS_CORE_TRUNCATE},
+            IFS_FS_CORE_READ | IFS_FS_CORE_WRITE | IFS_FS_CORE_CREATE |
+            IFS_FS_CORE_REMOVE | IFS_FS_CORE_RENAME | IFS_FS_CORE_TRUNCATE},
 #endif
-    .probe = guarded_probe,
-    .mount = guarded_mount,
-    .unmount = guarded_unmount,
-    .stat = guarded_stat_path,
-    .directory_entry = guarded_directory_entry,
-    .read = guarded_read_file,
+        .probe = guarded_probe,
+        .mount = guarded_mount,
+        .unmount = guarded_unmount,
+        .stat = guarded_stat_path,
+        .directory_entry = guarded_directory_entry,
+        .read = guarded_read_file,
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
-    .write = guarded_write_file,
-    .create = guarded_alloc_create,
-    .remove = guarded_alloc_remove,
-    .rename = guarded_alloc_rename,
-    .truncate = guarded_alloc_truncate
+        .write = guarded_write_file,
+        .create = guarded_alloc_create,
+        .remove = guarded_alloc_remove,
+        .rename = guarded_alloc_rename,
+        .truncate = guarded_alloc_truncate
 #endif
+    },
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
 };
 /* Expose the classic EXT3 access, modification and status-change times.
  * EXT3 has no creation timestamp, so that independent presence bit remains
@@ -4066,7 +4086,7 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t group,
 {
     if (minimum > IFS_FS_GROUP_ABI_V2 || maximum < IFS_FS_GROUP_ABI_V2)
         return NULL;
-    if (group == IFS_FS_GROUP_CORE) return &core_group.header;
+    if (group == IFS_FS_GROUP_CORE) return &core_group.base.header;
     if (group == IFS_FS_GROUP_VOLUME) return &volume_group.header;
     if (group == IFS_FS_GROUP_DEFRAG) return &defrag_group.header;
 #if !defined(IFS_EXT3_READ_ONLY_BUILD)
